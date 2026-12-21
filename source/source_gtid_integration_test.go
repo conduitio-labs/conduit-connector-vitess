@@ -390,10 +390,19 @@ func TestSource_CDC_MultiStatementTransaction(t *testing.T) { //nolint:parallelt
 	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
 
-	// A sentinel proves the stream is running before the transaction starts.
-	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (100, 'sentinel')", table))
-	_, missing := collect(readCtx, t, s, seen{op: opencdc.OperationCreate, id: 100, text: "sentinel"})
-	is.Equal(missing, []seen(nil))
+	// Sentinels prove the stream is running before the transaction starts. A
+	// stream started at "current" can begin after the first one is written, so
+	// write another until one arrives.
+	var ready bool
+	for id := 1000; id < 1020 && !ready; id++ {
+		execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (%d, 'sentinel')", table, id))
+
+		sentinelCtx, cancelSentinel := context.WithTimeout(readCtx, 5*time.Second)
+		_, missing := collect(sentinelCtx, t, s, seen{op: opencdc.OperationCreate, id: int64(id), text: "sentinel"})
+		cancelSentinel()
+		ready = len(missing) == 0
+	}
+	is.True(ready) // the change stream is running
 
 	execTx(ctx, t, cfg,
 		fmt.Sprintf("insert into %s (int_column, text_column) values (101, 'a'), (102, 'b'), (103, 'c')", table),
@@ -402,7 +411,7 @@ func TestSource_CDC_MultiStatementTransaction(t *testing.T) { //nolint:parallelt
 		fmt.Sprintf("delete from %s where int_column = 102", table),
 	)
 
-	_, missing = collect(readCtx, t, s,
+	_, missing := collect(readCtx, t, s,
 		seen{op: opencdc.OperationCreate, id: 101, text: "a"},
 		seen{op: opencdc.OperationCreate, id: 102, text: "b"},
 		seen{op: opencdc.OperationCreate, id: 103, text: "c"},
