@@ -613,7 +613,7 @@ func (c *cdc) reportStopped() {
 	err := ErrStopped
 	if c.ctxErr != nil {
 		if ctxErr := c.ctxErr(); ctxErr != nil {
-			// guard: stop-error-is-context-canceled tests=^TestSource_Stop_PassthroughModeEndsCleanly$
+			// guard: stop-error-is-context-canceled tests=^TestCDC_StopReasonDecidesWhetherItIsClean$
 			err = errors.Join(ErrStopped, ctxErr)
 		}
 	}

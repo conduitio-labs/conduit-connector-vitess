@@ -723,7 +723,7 @@ func TestSource_Teardown_EndsPromptlyAndLeaksNothing(t *testing.T) { //nolint:pa
 // connector is reported as errored. The drain must still deliver every buffered
 // record first (invariant 3).
 //
-// guard: stop-error-is-context-canceled tests=^TestSource_Stop_PassthroughModeEndsCleanly$
+// guard: stop-error-is-context-canceled tests=^TestCDC_StopReasonDecidesWhetherItIsClean$
 func TestSource_Stop_PassthroughModeEndsCleanly(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
 	is := is.New(t)
 	ctx := context.Background()
@@ -864,8 +864,11 @@ func TestSource_Stop_PassthroughModeDuringSnapshotEndsCleanly(t *testing.T) { //
 
 // Default batching, for contrast (#178): the read-ahead runs on the Open
 // context, which is cancelled only at Teardown, so the stream outlives a Stop of
-// the read loop and Teardown ends it. Teardown returns without error and the
-// reads that follow neither fail nor hang.
+// the read loop and Teardown ends it. The test checks that Teardown returns
+// without error and without leaking goroutines (goleak), after a snapshot and
+// the switch into CDC. It asserts nothing about reads after Teardown: those may
+// return any of several errors, and an assertion loose enough to pass them all
+// checks nothing.
 func TestSource_Stop_DefaultBatchingIsUnchanged(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
 	is := is.New(t)
 	ctx := context.Background()
@@ -902,9 +905,4 @@ func TestSource_Stop_DefaultBatchingIsUnchanged(t *testing.T) { //nolint:paralle
 
 	stop() // Stop of the read loop, then Teardown, as the engine does
 	is.NoErr(src.Teardown(ctx))
-
-	// What a read after Teardown reports is not a connector failure.
-	_, err := src.ReadN(ctx, 1)
-	is.True(err == nil || errors.Is(err, sdk.ErrBackoffRetry) || errors.Is(err, context.Canceled) ||
-		strings.Contains(err.Error(), "torn down") || strings.Contains(err.Error(), "stopped"))
 }

@@ -120,8 +120,20 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 // unwrap to context.Canceled, and would be reported as a failure of the source
 // (#178). The original error stays in the chain. A context that ended for
 // another reason (a deadline) keeps its own error, so a stall is not clean.
+//
+// The SDK returns nil for a Canceled Read without logging, so a real fault that
+// coincides with a stop would vanish. Unless the error is the iterator's own
+// stop signal or already is a cancellation, it is logged at Warn here. No record
+// is lost either way: the failed Read delivered none, and the fault comes back
+// on the next run if it persists.
 func readError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
+		if !errors.Is(err, iterator.ErrStopped) && !errors.Is(err, context.Canceled) {
+			sdk.Logger(ctx).Warn().Err(err).
+				Msg("read failed while the source was stopping; treated as a stop")
+		}
+
+		// guard: stop-read-error-is-context-canceled tests=^TestSource_Stop_PassthroughModeDuringSnapshotEndsCleanly$
 		return errors.Join(err, ctxErr)
 	}
 

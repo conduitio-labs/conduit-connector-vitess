@@ -15,14 +15,19 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
 	"github.com/conduitio-labs/conduit-connector-vitess/source/mock"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/matryer/is"
+	"github.com/rs/zerolog"
 	"go.uber.org/mock/gomock"
 )
 
@@ -263,4 +268,67 @@ func TestSource_TeardownFail(t *testing.T) {
 
 	err := s.Teardown(ctx)
 	is.Equal(err != nil, true)
+}
+
+// A fault that coincides with a stop is turned into a clean stop for the SDK,
+// which does not log a Canceled Read. readError must log it, or it vanishes.
+func TestReadError_LogsAFaultThatCoincidesWithAStop(t *testing.T) {
+	t.Parallel()
+
+	fault := errors.New("rpc error: code = Unavailable desc = connection reset")
+
+	tests := []struct {
+		name       string
+		ctx        func() (context.Context, context.CancelFunc)
+		err        error
+		wantCancel bool
+		wantLog    bool
+	}{
+		{
+			name: "fault on a cancelled context is logged and marked clean",
+			ctx: func() (context.Context, context.CancelFunc) {
+				c, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				return c, func() {}
+			},
+			err: fmt.Errorf("get next record: %w", fault), wantCancel: true, wantLog: true,
+		},
+		{
+			name: "the iterator stop signal is not logged",
+			ctx: func() (context.Context, context.CancelFunc) {
+				c, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				return c, func() {}
+			},
+			err:        fmt.Errorf("has next: %w", errors.Join(iterator.ErrStopped, context.Canceled)),
+			wantCancel: true,
+		},
+		{
+			name: "a live context is untouched and not logged",
+			ctx: func() (context.Context, context.CancelFunc) {
+				return context.WithCancel(context.Background())
+			},
+			err: fault,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			is := is.New(t)
+
+			var buf bytes.Buffer
+			ctx, cancel := tc.ctx()
+			defer cancel()
+			ctx = zerolog.New(&buf).WithContext(ctx)
+
+			got := readError(ctx, tc.err)
+
+			is.True(errors.Is(got, tc.err))
+			is.Equal(errors.Is(got, context.Canceled), tc.wantCancel)
+			is.Equal(strings.Contains(buf.String(), "connection reset"), tc.wantLog)
+		})
+	}
 }
