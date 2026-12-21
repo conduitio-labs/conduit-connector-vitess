@@ -5,7 +5,7 @@ go 1.26.11
 require (
 	github.com/brianvoe/gofakeit v3.18.0+incompatible
 	github.com/conduitio/conduit-commons v0.14.0
-	github.com/conduitio/conduit-connector-sdk v0.18.3
+	github.com/conduitio/conduit-connector-sdk v0.18.4
 	github.com/doug-martin/goqu/v9 v9.19.0
 	github.com/matryer/is v1.4.1
 	github.com/rs/zerolog v1.35.1

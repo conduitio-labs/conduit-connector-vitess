@@ -60,10 +60,11 @@ var (
 type Combined struct {
 	// mu guards snapshot, cdc and stopped: Stop and the read path (HasNext,
 	// Next, switchToCDCIterator) run on different goroutines.
-	mu       sync.Mutex
-	snapshot *snapshot
-	cdc      *cdc
-	stopped  bool
+	mu        sync.Mutex
+	closeOnce sync.Once
+	snapshot  *snapshot
+	cdc       *cdc
+	stopped   bool
 
 	// startGtids is the per-shard GTID set captured before the snapshot began
 	// (or read back from the saved position). The switch to CDC starts from it.
@@ -291,16 +292,16 @@ func (c *Combined) Stop(ctx context.Context) error {
 	// guard: combined-stop-vs-switch tests=^TestCombined_Stop(RacesSwitch|DuringSwitchClosesNewCDC)$
 	c.stopped = true
 
+	// The vtgate connection is the Combined's own and outlives both
+	// iterators; close it once they are stopped so its goroutines end too.
+	defer func() { _ = c.closeConn() }()
+
 	if c.snapshot != nil {
 		return c.snapshot.stop(ctx)
 	}
 
 	if c.cdc != nil {
 		return c.cdc.Stop(ctx)
-	}
-
-	if c.conn != nil {
-		c.conn.Close()
 	}
 
 	return nil
@@ -337,6 +338,16 @@ func (c *Combined) switchToCDCIterator(ctx context.Context) (*cdc, error) {
 		Position: &Position{Mode: ModeCDC, Keyspace: c.keyspace, ShardGtids: c.startGtids},
 	})
 	if err != nil {
+		// A switch that lost the race with Stop fails because the connection
+		// was closed under it; that is a stop, not an error.
+		c.mu.Lock()
+		stopped = c.stopped
+		c.mu.Unlock()
+
+		if stopped {
+			return nil, ErrStopped
+		}
+
 		return nil, fmt.Errorf("init cdc iterator: %w", err)
 	}
 
@@ -370,9 +381,11 @@ func (c *Combined) captureGtids(ctx context.Context, tabletType string) ([]*binl
 
 // closeConn closes the vtgate connection.
 func (c *Combined) closeConn() error {
-	if c.conn != nil {
-		c.conn.Close()
-	}
+	c.closeOnce.Do(func() {
+		if c.conn != nil {
+			c.conn.Close()
+		}
+	})
 
 	return nil
 }

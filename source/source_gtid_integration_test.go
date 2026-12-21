@@ -28,6 +28,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/matryer/is"
+	"go.uber.org/goleak"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
@@ -586,4 +587,60 @@ func rowsOnShard(ctx context.Context, t *testing.T, cfg map[string]string, shard
 	}
 
 	return n
+}
+
+// Invariant 7: Teardown ends the source promptly and leaks nothing, in both
+// phases. Since SDK v0.18.4 the context given to Open is cancelled at Teardown,
+// and a Read that does not return gets sdk.source.reader_not_stopped after 30s
+// and the connector's Teardown is skipped. The source runs behind the SDK's real
+// middleware (batch read-ahead included), reads while Teardown happens, and the
+// goroutines it started must be gone afterwards.
+//
+// guard: cdc-listener-ends-on-context-cancel tests=^TestSource_Teardown_EndsPromptlyAndLeaksNothing$
+func TestSource_Teardown_EndsPromptlyAndLeaksNothing(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	for _, phase := range []string{"snapshot", "cdc"} { //nolint:paralleltest // see above
+		t.Run(phase, func(t *testing.T) {
+			is := is.New(t)
+			ctx := context.Background()
+			table := "conduit_teardown_" + phase
+
+			cfg := prepareConfig(t, table)
+			cfg[ConfigBatchSize] = "2"
+			cfg[ConfigSnapshot] = fmt.Sprint(phase == "snapshot")
+			prepareGTIDTable(ctx, t, cfg, table)
+			for id := 1; id <= 20; id++ {
+				execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (%d, 'v')", table, id))
+			}
+
+			defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+			src := NewSource()
+			is.NoErr(configureSource(ctx, src, cfg))
+			is.NoErr(src.Open(ctx, nil))
+
+			// Reads in flight, as the engine does.
+			readCtx, cancelRead := context.WithCancel(ctx)
+			readDone := make(chan struct{})
+			go func() {
+				defer close(readDone)
+				for readCtx.Err() == nil {
+					if _, err := src.ReadN(readCtx, 5); err != nil && !errors.Is(err, sdk.ErrBackoffRetry) {
+						return
+					}
+				}
+			}()
+
+			if phase == "cdc" {
+				execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (500, 'live')", table))
+			}
+			time.Sleep(time.Second)
+
+			start := time.Now()
+			is.NoErr(src.Teardown(ctx)) // not sdk.source.reader_not_stopped
+			is.True(time.Since(start) < 10*time.Second)
+
+			cancelRead()
+			<-readDone
+		})
+	}
 }
