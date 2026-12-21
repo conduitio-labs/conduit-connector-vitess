@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -191,6 +192,15 @@ func prepareGTIDTable(ctx context.Context, t *testing.T, cfg map[string]string, 
 	t.Cleanup(func() {
 		_ = clearData(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType], table)
 	})
+}
+
+// freshTable returns a table name no earlier run used. A table dropped and
+// created again under the same name can pass waitTableReadable on the schema
+// vtgate tracked for the dropped one, and the snapshot then fails with
+// "VT09015: schema tracking required" once the tracker sees the drop (#191,
+// with -count above 1). A new name has no tracked schema to go stale.
+func freshTable(prefix string) string {
+	return prefix + "_" + strconv.FormatInt(time.Now().UnixNano(), 36)
 }
 
 // Invariant 3: at-least-once. The snapshot is a cursor of separate reads, not
@@ -731,7 +741,7 @@ func TestSource_Teardown_EndsPromptlyAndLeaksNothing(t *testing.T) { //nolint:pa
 func TestSource_Stop_PassthroughModeEndsCleanly(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
 	is := is.New(t)
 	ctx := context.Background()
-	table := "conduit_stop_passthrough"
+	table := freshTable("conduit_stop_passthrough")
 
 	cfg := prepareConfig(t, table)
 	cfg[ConfigBatchSize] = "2"

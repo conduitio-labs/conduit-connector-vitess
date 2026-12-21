@@ -64,6 +64,9 @@ type cdc struct {
 	cancel context.CancelFunc
 	// ctxErr returns why the stream context ended (nil while it is live).
 	ctxErr func() error
+	// exited is closed when the listener returns; nil for an iterator whose
+	// listener was never started.
+	exited chan struct{}
 	// failed is the error that stopped the stream, once the reader saw it.
 	// Only the goroutine that reads the iterator (HasNext, Next) touches it.
 	failed error
@@ -107,6 +110,7 @@ func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
 		done:           streamCtx.Done(),
 		cancel:         cancel,
 		ctxErr:         streamCtx.Err,
+		exited:         make(chan struct{}),
 	}
 
 	// Invariant 2: change capture starts at an explicit GTID. "current" in a
@@ -139,10 +143,30 @@ func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
 // HasNext and only then Next, and an error that only Next returned would never
 // be seen: the stream would be dead, HasNext would say false for ever, and Read
 // would back off for ever instead of failing (invariant 3).
+//
+// Once the stream context has ended, HasNext waits for the listener to return
+// before it answers, so a reader sees the records the listener still had and
+// then the reason the stream ended, never "nothing yet" in between (#191). The
+// wait is short: a cancelled stream's Recv returns, and a listener blocked on a
+// send gives up when the context ends (cdc-listener-ends-on-context-cancel).
 func (c *cdc) HasNext(context.Context) (bool, error) {
 	// Records that arrived before the failure are delivered first.
 	if len(c.records) > 0 {
 		return true, nil
+	}
+
+	// Invariant 3: after a stop, every record the listener queued is read
+	// before the stop error. Without the wait, HasNext could answer false
+	// between the cancellation and the listener's report, and a reader that
+	// takes false after a stop as the end (passthrough mode, sdk.batch.size 0)
+	// saw a backoff instead of the clean stop.
+	// guard: cdc-hasnext-waits-for-listener-after-stop tests=^TestCDC_HasNextAfterStopWaitsForTheListener$
+	if c.exited != nil && c.isDone() {
+		<-c.exited
+
+		if len(c.records) > 0 {
+			return true, nil
+		}
 	}
 
 	// guard: cdc-hasnext-reports-stream-error tests=^TestCombined_HasNextReportsStreamError$
@@ -290,11 +314,20 @@ func (c *cdc) constructRuleFilter(table, orderingColumn string, columns []string
 // If the VStream encountered an error the method will send it to the errCh channel.
 // All the data are sent to the records channel.
 func (c *cdc) listen(ctx context.Context) {
+	if c.exited != nil {
+		defer close(c.exited)
+	}
+
 	received := false
 
 	for {
 		select {
 		case <-c.stopCh:
+			// Stop cancelled the stream too: say so, or a HasNext after the
+			// stop would find neither a record nor a reason (#191).
+			// guard: cdc-listener-reports-stop-signal tests=^TestCDC_HasNextAfterStopWaitsForTheListener$
+			c.reportStopped()
+
 			return
 
 		default:
