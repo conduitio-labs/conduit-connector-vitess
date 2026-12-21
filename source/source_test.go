@@ -401,3 +401,64 @@ func TestReadError_LogsAFaultThatCoincidesWithAStop(t *testing.T) {
 		})
 	}
 }
+
+// Invariant 3 (#182): a Read whose context ended by deadline was not stopped,
+// so it is a failure, logged and returned, even when the error it failed with
+// unwraps to context.Canceled. The SDK treats any error that unwraps to
+// context.Canceled as a clean stop and reports nothing.
+//
+// guard: deadline-read-is-not-a-clean-stop tests=^TestReadError_DeadlineIsNeverACleanStop$
+func TestReadError_DeadlineIsNeverACleanStop(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		// chained: the result still wraps err (it does not unwrap to
+		// context.Canceled, so it can stay in the chain).
+		chained bool
+	}{
+		{
+			name: "a context cancellation after a deadline",
+			err:  fmt.Errorf("get next record: %w", context.Canceled),
+		},
+		{
+			name: "the iterator stop signal joined with a cancellation after a deadline",
+			err:  fmt.Errorf("has next: %w", errors.Join(iterator.ErrStopped, context.Canceled)),
+		},
+		{
+			name:    "the iterator stop signal after a deadline",
+			err:     fmt.Errorf("has next: %w", iterator.ErrStopped),
+			chained: true,
+		},
+		{
+			name:    "a coded error after a deadline keeps its code",
+			err:     fmt.Errorf("has next: %w", &iterator.CodedError{Code: iterator.CodeGTIDUnavailable, Message: "m", Fix: "f"}),
+			chained: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			is := is.New(t)
+
+			var buf bytes.Buffer
+			ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer cancel()
+			ctx = zerolog.New(&buf).WithContext(ctx)
+
+			got := readError(ctx, tc.err)
+
+			is.True(!errors.Is(got, context.Canceled)) // not a clean stop for the SDK
+			is.True(errors.Is(got, context.DeadlineExceeded))
+			is.True(strings.Contains(got.Error(), tc.err.Error())) // the cause is not lost
+			is.Equal(errors.Is(got, tc.err), tc.chained)
+			if tc.chained {
+				is.Equal(iterator.CodeOf(got), iterator.CodeOf(tc.err))
+			}
+			is.Equal(strings.Count(buf.String(), `"level":"warn"`), 1)
+			is.Equal(strings.Count(buf.String(), "\n"), 1)
+		})
+	}
+}
