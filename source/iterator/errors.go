@@ -23,4 +23,6 @@ var (
 	ErrFindAllShardsInKeyspaceReturnedNothing = errors.New("FindAllShardsInKeyspace returned nothing")
 	// ErrNoIterator occurs when the [Combined] iterator doesn't have any underlying iterators ([Snapshot] or [CDC]).
 	ErrNoIterator = errors.New("combined doesn't have an iterator")
+	// ErrStopped occurs when the [Combined] iterator is stopped while it switches to the cdc iterator.
+	ErrStopped = errors.New("combined iterator is stopped")
 )

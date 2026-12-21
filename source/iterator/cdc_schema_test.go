@@ -23,17 +23,20 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/conduitio/conduit-connector-sdk/schema"
 	"github.com/matryer/is"
-	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/query"
 )
 
-// recordSource hands out records that were built by the connector's CDC
-// iterator, so that they pass through the SDK's real source middleware chain.
+// recordSource hands out the records the connector's CDC iterator built, so
+// that they pass through the SDK's real source middleware chain. It returns
+// the records once, then blocks until its context is done, like a source with
+// nothing more to read. Returning the same record again would make the SDK's
+// background read goroutine mutate its metadata while the test reads it.
 type recordSource struct {
 	sdk.UnimplementedSource
 
-	cfg recordSourceConfig
-	rec opencdc.Record
+	cfg  recordSourceConfig
+	recs chan opencdc.Record
 }
 
 type recordSourceConfig struct {
@@ -44,17 +47,46 @@ func (s *recordSource) Config() sdk.SourceConfig                     { return &s
 func (s *recordSource) Open(context.Context, opencdc.Position) error { return nil }
 func (s *recordSource) Teardown(context.Context) error               { return nil }
 func (s *recordSource) Ack(context.Context, opencdc.Position) error  { return nil }
-func (s *recordSource) Read(context.Context) (opencdc.Record, error) {
-	return s.rec, nil
+func (s *recordSource) Read(ctx context.Context) (opencdc.Record, error) {
+	select {
+	case rec := <-s.recs:
+		return rec, nil
+	case <-ctx.Done():
+		return opencdc.Record{}, ctx.Err()
+	}
 }
+
+// vitessRow builds a binlog row; a nil value is a NULL (length -1).
+func vitessRow(values ...*string) *query.Row {
+	row := &query.Row{}
+	for _, v := range values {
+		if v == nil {
+			row.Lengths = append(row.Lengths, -1)
+
+			continue
+		}
+		row.Lengths = append(row.Lengths, int64(len(*v)))
+		row.Values = append(row.Values, *v...)
+	}
+
+	return row
+}
+
+func strp(s string) *string { return &s }
 
 // Invariant 6: schema handling never silently mangles data.
 //
-// Vitess row images always carry every column, so "a field only one image has"
-// shows up as a column that is NULL in one image and set in the other. The SDK
-// used to infer the payload schema from After alone and encode Before with it:
-// a value that only Before had was dropped without an error, and a value that
-// only After had failed every read.
+// Vitess row images carry every column, so "a field only one image has" shows
+// up as a column that is NULL in one image and set in the other. Before SDK
+// v0.18.3 the payload schema was inferred from After alone and Before was
+// encoded with it. A value that is NULL in Before and set in After failed
+// every read, and the pipeline stopped on each restart. The other direction
+// already worked on v0.18.2 (the test pins it); the silent drop of a field only
+// Before has cannot occur through this connector, because it always emits
+// every column.
+//
+// The record is built from a VEvent by processRowEvent, as the vstream
+// listener does, then read through the SDK's default middleware chain.
 func TestCDC_UpdateWithNullInOneImage_SurvivesSDKSchemaChain(t *testing.T) {
 	t.Parallel()
 
@@ -62,26 +94,24 @@ func TestCDC_UpdateWithNullInOneImage_SurvivesSDKSchemaChain(t *testing.T) {
 		{Name: "int_column", Type: query.Type_INT32},
 		{Name: "text_column", Type: query.Type_TEXT},
 	}
-	intRow := sqltypes.MakeTrusted(query.Type_INT32, []byte("1"))
-	text := sqltypes.MakeTrusted(query.Type_TEXT, []byte("Alex"))
 
 	tests := []struct {
 		name          string
-		before, after []sqltypes.Value
+		before, after *query.Row
 		wantBefore    opencdc.StructuredData
 		wantAfter     opencdc.StructuredData
 	}{
 		{
 			name:       "value only in before (set to NULL)",
-			before:     []sqltypes.Value{intRow, text},
-			after:      []sqltypes.Value{intRow, sqltypes.NULL},
+			before:     vitessRow(strp("1"), strp("Alex")),
+			after:      vitessRow(strp("1"), nil),
 			wantBefore: opencdc.StructuredData{"int_column": int64(1), "text_column": "Alex"},
 			wantAfter:  opencdc.StructuredData{"int_column": int64(1), "text_column": nil},
 		},
 		{
 			name:       "value only in after (set from NULL)",
-			before:     []sqltypes.Value{intRow, sqltypes.NULL},
-			after:      []sqltypes.Value{intRow, text},
+			before:     vitessRow(strp("1"), nil),
+			after:      vitessRow(strp("1"), strp("Alex")),
 			wantBefore: opencdc.StructuredData{"int_column": int64(1), "text_column": nil},
 			wantAfter:  opencdc.StructuredData{"int_column": int64(1), "text_column": "Alex"},
 		},
@@ -90,7 +120,8 @@ func TestCDC_UpdateWithNullInOneImage_SurvivesSDKSchemaChain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			is := is.New(t)
-			ctx := context.Background()
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
 
 			c := &cdc{
 				fields:         fields,
@@ -98,11 +129,22 @@ func TestCDC_UpdateWithNullInOneImage_SurvivesSDKSchemaChain(t *testing.T) {
 				keyColumn:      "int_column",
 				orderingColumn: "int_column",
 				position:       &Position{Mode: ModeCDC, Keyspace: "test"},
+				records:        make(chan opencdc.Record, 1),
 			}
-			rec, err := c.transformRowsToRecord(tc.before, tc.after, opencdc.OperationUpdate)
-			is.NoErr(err)
+			is.NoErr(c.processRowEvent(&binlogdata.VEvent{
+				Type: binlogdata.VEventType_ROW,
+				RowEvent: &binlogdata.RowEvent{
+					RowChanges: []*binlogdata.RowChange{{Before: tc.before, After: tc.after}},
+				},
+			}))
+			rec := <-c.records
+			is.Equal(rec.Operation, opencdc.OperationUpdate)
 
-			src := sdk.SourceWithMiddleware(&recordSource{rec: rec})
+			recs := make(chan opencdc.Record, 1)
+			recs <- rec
+			src := sdk.SourceWithMiddleware(&recordSource{recs: recs})
+			defer func() { is.NoErr(src.Teardown(ctx)) }()
+
 			raw, err := os.ReadFile("../../connector.yaml")
 			is.NoErr(err)
 			spec, err := sdk.ParseYAMLSpecification(ctx, string(raw), "")
