@@ -164,6 +164,9 @@ func (c *cdc) HasNext(context.Context) (bool, error) {
 	if c.exited != nil && c.isDone() {
 		<-c.exited
 
+		// The listener can still queue a record after the cancellation: its
+		// send picks at random between a free slot and the closed context.
+		// guard: cdc-hasnext-rechecks-records-after-listener tests=^TestCDC_HasNextAfterStopWaitsForTheListener$
 		if len(c.records) > 0 {
 			return true, nil
 		}

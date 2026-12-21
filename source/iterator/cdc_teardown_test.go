@@ -244,6 +244,26 @@ func (r heldReader) Recv() ([]*binlogdata.VEvent, error) {
 	return nil, context.Canceled
 }
 
+// lateRecordReader is a stream that, once the test releases it after the
+// cancellation, still hands the listener one transaction, then fails as a
+// cancelled stream does.
+type lateRecordReader struct {
+	done    <-chan struct{}
+	release chan struct{}
+	sent    *bool
+}
+
+func (r lateRecordReader) Recv() ([]*binlogdata.VEvent, error) {
+	if *r.sent {
+		return nil, context.Canceled
+	}
+	<-r.done
+	<-r.release
+	*r.sent = true
+
+	return []*binlogdata.VEvent{fieldEvent(), rowEventOf("1"), vgtidEvent("MySQL56/u:1-2")}, nil
+}
+
 // Regression test for #191. Between a stop and the listener's report of it,
 // HasNext answered "no record, no error", so a passthrough Read on the
 // cancelled context returned sdk.ErrBackoffRetry instead of the clean stop, at
@@ -309,4 +329,51 @@ func TestCDC_HasNextAfterStopWaitsForTheListener(t *testing.T) {
 			})
 		})
 	}
+
+	// The listener's send of a record it got after the cancellation picks at
+	// random between the free slot and the closed context, so the case runs
+	// many times: a record that made it into the channel must come out before
+	// the stop error, never after it (invariant 3).
+	t.Run("a record queued after the stop comes out before the stop error", func(t *testing.T) {
+		t.Parallel()
+
+		queued := 0
+		for range 64 {
+			synctest.Test(t, func(t *testing.T) {
+				is := is.New(t)
+
+				c := newTeardownCDC(context.Background(), true)
+				release := make(chan struct{})
+				c.reader = lateRecordReader{done: c.done, release: release, sent: new(bool)}
+				go c.listen(context.Background())
+				synctest.Wait() // the listener is in Recv
+				is.NoErr(c.Stop(context.Background()))
+
+				answered := make(chan answer, 1)
+				go func() {
+					hasNext, err := c.HasNext(context.Background())
+					answered <- answer{hasNext, err}
+				}()
+				close(release)
+				a := <-answered
+
+				if a.hasNext {
+					queued++
+					rec, err := c.Next(context.Background())
+					is.NoErr(err)
+					is.Equal(string(rec.Key.Bytes()), `{"int_column":1}`)
+
+					a.hasNext, a.err = c.HasNext(context.Background())
+				}
+				is.Equal(len(c.records), 0) // nothing left behind the stop error
+				is.True(!a.hasNext)
+				is.True(errors.Is(a.err, ErrStopped))
+				is.True(errors.Is(a.err, context.Canceled))
+			})
+		}
+		t.Logf("record queued after the stop in %d of 64 runs", queued)
+		if queued == 0 {
+			t.Fatal("no run queued a record after the stop: the case tested nothing")
+		}
+	})
 }

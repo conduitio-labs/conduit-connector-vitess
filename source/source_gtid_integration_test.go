@@ -198,7 +198,8 @@ func prepareGTIDTable(ctx context.Context, t *testing.T, cfg map[string]string, 
 // created again under the same name can pass waitTableReadable on the schema
 // vtgate tracked for the dropped one, and the snapshot then fails with
 // "VT09015: schema tracking required" once the tracker sees the drop (#191,
-// with -count above 1). A new name has no tracked schema to go stale.
+// with -count above 1). A new name has no tracked schema to go stale. The
+// stop and teardown tests use it; the other GTID tests still reuse their names.
 func freshTable(prefix string) string {
 	return prefix + "_" + strconv.FormatInt(time.Now().UnixNano(), 36)
 }
@@ -646,7 +647,7 @@ func TestSource_Teardown_EndsPromptlyAndLeaksNothing(t *testing.T) { //nolint:pa
 		t.Run(phase, func(t *testing.T) {
 			is := is.New(t)
 			ctx := context.Background()
-			table := "conduit_teardown_" + phase
+			table := freshTable("conduit_teardown_" + phase)
 
 			rows := 20
 			if phase == "snapshot" {
@@ -837,7 +838,7 @@ func TestSource_Stop_PassthroughModeEndsCleanly(t *testing.T) { //nolint:paralle
 func TestSource_Stop_PassthroughModeDuringSnapshotEndsCleanly(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
 	is := is.New(t)
 	ctx := context.Background()
-	table := "conduit_stop_passthrough_snapshot"
+	table := freshTable("conduit_stop_passthrough_snapshot")
 
 	cfg := prepareConfig(t, table)
 	cfg[ConfigBatchSize] = "1"
@@ -912,7 +913,7 @@ func (b *syncBuffer) String() string {
 func TestSource_Stop_DefaultBatchingIsUnchanged(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
 	is := is.New(t)
 	ctx := context.Background()
-	table := "conduit_stop_default_batching"
+	table := freshTable("conduit_stop_default_batching")
 
 	cfg := prepareConfig(t, table)
 	cfg[ConfigBatchSize] = "2"
