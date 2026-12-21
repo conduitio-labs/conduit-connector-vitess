@@ -421,3 +421,62 @@ func TestSource_CDC_MultiStatementTransaction(t *testing.T) { //nolint:parallelt
 	)
 	is.Equal(missing, []seen(nil)) // every statement of the transaction arrives
 }
+
+// Invariant 2 and 3: a restart after only the first record of a transaction was
+// acked must not skip the rest of it (#172). Every record of a transaction used
+// to carry the GTID after the commit, so the position of the first record
+// already pointed past the whole transaction. The source is "killed" after the
+// first record: it is torn down with the other records unread, then reopened
+// from the first record's position. The remaining rows must arrive (the first
+// may arrive again: at-least-once). The transaction is the first one after the
+// start, which also covers a change-only start: it begins at an explicit GTID,
+// not at "current".
+//
+// guard: cdc-partial-ack-resumes-before-transaction tests=^TestSource_CDC_RestartAfterPartialTransactionAck$
+func TestSource_CDC_RestartAfterPartialTransactionAck(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	table := "conduit_cdc_partial_tx_ack"
+
+	cfg := prepareConfig(t, table)
+	cfg[ConfigSnapshot] = "false"
+	prepareGTIDTable(ctx, t, cfg, table)
+
+	s := new(Source)
+	is.NoErr(configureSource(ctx, s, cfg))
+	is.NoErr(s.Open(ctx, nil))
+
+	// The transaction is the first change after Open, with no sentinel before
+	// it, and is written right away; the start GTID was captured in Open, so
+	// it is replayed even if the stream starts later.
+	execTx(ctx, t, cfg,
+		fmt.Sprintf("insert into %s (int_column, text_column) values (201, 'a'), (202, 'b')", table),
+		fmt.Sprintf("insert into %s (int_column, text_column) values (203, 'c')", table),
+	)
+
+	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	first, err := readWithRetry(readCtx, t, s, time.Second)
+	is.NoErr(err)
+	is.Equal(first.Operation, opencdc.OperationCreate)
+	is.NoErr(s.Ack(ctx, first.Position)) // only the first record is acked
+
+	is.NoErr(s.Teardown(ctx)) // the kill: the other records were never acked
+
+	// Reopen from the acked position.
+	s2 := new(Source)
+	is.NoErr(configureSource(ctx, s2, cfg))
+	is.NoErr(s2.Open(ctx, first.Position))
+	t.Cleanup(func() { _ = s2.Teardown(ctx) })
+
+	_, missing := collect(readCtx, t, s2,
+		seen{op: opencdc.OperationCreate, id: 201, text: "a"},
+		seen{op: opencdc.OperationCreate, id: 202, text: "b"},
+		seen{op: opencdc.OperationCreate, id: 203, text: "c"},
+	)
+	// 201 is acked and may or may not be replayed; 202 and 203 must arrive.
+	for _, m := range missing {
+		is.True(m.id == 201)
+	}
+}

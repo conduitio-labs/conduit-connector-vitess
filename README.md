@@ -84,6 +84,16 @@ Upgrading from v0.1.x:
   from replicas; they now always come from the primary (the default is `primary`). This closes the loss window and adds
   read load to the primary during the snapshot.
 
+### Transactions and restarts
+
+A transaction that changes several rows of the table is delivered as several records, in order. Only the last record of
+a transaction carries the position after the commit; the others carry the position from before it. If the pipeline stops
+after some records of a transaction were acknowledged, it resumes before that transaction and delivers it again, so the
+acknowledged records of an interrupted transaction can arrive twice (at-least-once). A destination that upserts by key
+absorbs this. With `snapshot: false` and no saved position, the source starts at the GTID the primary has executed when it
+opens, read the same way as for the snapshot; if that read fails the source stops with
+`vitess.source.gtid_capture_failed`.
+
 ### Positions and upgrading from v0.1.x
 
 Positions carry a `version` (2 from v0.2.0). A snapshot position written by v0.1.x has no start GTID, so the source

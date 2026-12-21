@@ -304,9 +304,7 @@ func (c *cdc) listen(ctx context.Context) {
 				case eventType == binlogdata.VEventType_VGTID && len(c.pendingRows) > 0:
 					// The VGTID closes the transaction: every ROW event since
 					// the previous one belongs to it.
-					c.position.ShardGtids = event.Vgtid.ShardGtids
-
-					err := c.processRowEvents(c.pendingRows)
+					err := c.processTransaction(c.pendingRows, event.Vgtid.ShardGtids)
 					c.pendingRows = c.pendingRows[:0]
 					if err != nil {
 						sdk.Logger(ctx).Error().Str("err", err.Error()).Msg("process row event")
@@ -341,17 +339,6 @@ func (c *cdc) listen(ctx context.Context) {
 	}
 }
 
-// processRowEvents processes the row events of one transaction, in order.
-func (c *cdc) processRowEvents(events []*binlogdata.VEvent) error {
-	for _, event := range events {
-		if err := c.processRowEvent(event); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
 // streamError wraps an error of the VStream. A stream that fails before it
 // delivered anything did not start from the GTID it was given; the most likely
 // cause is that the binary logs holding it were purged ("Cannot replicate
@@ -384,38 +371,82 @@ func gtidsString(gtids []*binlogdata.ShardGtid) string {
 	return strings.Join(parts, ",")
 }
 
-// processRowEvent makes rows from the event.RowEvent.RowChanges trusted,
-// constructs the resulting slice containing all needed sqltypes.Values,
-// transforms it to a opencdc.Record and sends the record to a c.records channel.
+// processTransaction emits the records of one transaction, in order, and then
+// moves the iterator's position to the GTID the VGTID event reports.
+//
+// Invariant 2: a record's position is the point to resume from once that record
+// is acked. Every record of the transaction except the last carries the GTID
+// from before the transaction, so a restart after a partial ack replays the
+// transaction (at-least-once, invariant 3) instead of skipping the rest of it
+// (#172). Only the last record carries the GTID after the commit: its ack means
+// the whole transaction was handled, because acks arrive in order.
+// guard: cdc-partial-ack-resumes-before-transaction tests=^TestSource_CDC_RestartAfterPartialTransactionAck$
+func (c *cdc) processTransaction(events []*binlogdata.VEvent, postGtids []*binlogdata.ShardGtid) error {
+	var changes []*binlogdata.RowChange
+	for _, event := range events {
+		changes = append(changes, event.RowEvent.RowChanges...)
+	}
+
+	preGtids := c.position.ShardGtids
+	for i, change := range changes {
+		c.position.ShardGtids = preGtids
+		if i == len(changes)-1 {
+			c.position.ShardGtids = postGtids
+		}
+
+		if err := c.processRowChange(change); err != nil {
+			return err
+		}
+	}
+
+	// A transaction without rows for this table still moves the position.
+	c.position.ShardGtids = postGtids
+
+	return nil
+}
+
+// processRowEvent processes the changes of one ROW event with the iterator's
+// current position.
 func (c *cdc) processRowEvent(event *binlogdata.VEvent) error {
 	for _, change := range event.RowEvent.RowChanges {
-		var (
-			valuesBefore []sqltypes.Value
-			valuesAfter  []sqltypes.Value
-			operation    = opencdc.OperationCreate
-		)
-
-		switch after, before := change.After, change.Before; {
-		case after != nil && before != nil:
-			operation = opencdc.OperationUpdate
-			valuesBefore = sqltypes.MakeRowTrusted(c.fields, before)
-			valuesAfter = sqltypes.MakeRowTrusted(c.fields, after)
-
-		case before != nil:
-			operation = opencdc.OperationDelete
-			valuesAfter = sqltypes.MakeRowTrusted(c.fields, before)
-
-		default:
-			valuesAfter = sqltypes.MakeRowTrusted(c.fields, after)
+		if err := c.processRowChange(change); err != nil {
+			return err
 		}
-
-		record, err := c.transformRowsToRecord(valuesBefore, valuesAfter, operation)
-		if err != nil {
-			return fmt.Errorf("transform rows to record: %w", err)
-		}
-
-		c.records <- record
 	}
+
+	return nil
+}
+
+// processRowChange makes the row of change trusted, constructs the resulting
+// slice containing all needed sqltypes.Values, transforms it to a opencdc.Record
+// and sends the record to the c.records channel.
+func (c *cdc) processRowChange(change *binlogdata.RowChange) error {
+	var (
+		valuesBefore []sqltypes.Value
+		valuesAfter  []sqltypes.Value
+		operation    = opencdc.OperationCreate
+	)
+
+	switch after, before := change.After, change.Before; {
+	case after != nil && before != nil:
+		operation = opencdc.OperationUpdate
+		valuesBefore = sqltypes.MakeRowTrusted(c.fields, before)
+		valuesAfter = sqltypes.MakeRowTrusted(c.fields, after)
+
+	case before != nil:
+		operation = opencdc.OperationDelete
+		valuesAfter = sqltypes.MakeRowTrusted(c.fields, before)
+
+	default:
+		valuesAfter = sqltypes.MakeRowTrusted(c.fields, after)
+	}
+
+	record, err := c.transformRowsToRecord(valuesBefore, valuesAfter, operation)
+	if err != nil {
+		return fmt.Errorf("transform rows to record: %w", err)
+	}
+
+	c.records <- record
 
 	return nil
 }

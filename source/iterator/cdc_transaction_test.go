@@ -146,3 +146,28 @@ func TestCDC_AllRowEventsOfATransactionAreDelivered(t *testing.T) {
 		})
 	}
 }
+
+// Invariant 2: the position of every record but the last of a transaction is
+// the GTID from before it; only the last carries the GTID after the commit
+// (#172).
+//
+// guard: cdc-partial-ack-resumes-before-transaction tests=^TestCDC_TransactionPositions$
+func TestCDC_TransactionPositions(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	recs := drainCDC(t, []*binlogdata.VEvent{
+		fieldEvent(),
+		rowEventOf("1", "2"), rowEventOf("3"), vgtidEvent("MySQL56/u:1-2"),
+		rowEventOf("4"), vgtidEvent("MySQL56/u:1-3"),
+	})
+	is.Equal(len(recs), 4)
+
+	want := []string{"MySQL56/u:1-1", "MySQL56/u:1-1", "MySQL56/u:1-2", "MySQL56/u:1-3"}
+	for i, r := range recs {
+		pos, err := ParsePosition(r.Position)
+		is.NoErr(err)
+		is.Equal(len(pos.ShardGtids), 1)
+		is.Equal(pos.ShardGtids[0].Gtid, want[i])
+	}
+}
