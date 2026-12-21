@@ -77,7 +77,7 @@ func TestAcceptance(t *testing.T) {
 	sdk.AcceptanceTest(t, &driver{
 		ConfigurableAcceptanceTestDriver: sdk.ConfigurableAcceptanceTestDriver{
 			Config: sdk.ConfigurableAcceptanceTestDriverConfig{
-				Connector:         Connector,
+				Connector:         acceptanceConnector(),
 				SourceConfig:      cfg,
 				DestinationConfig: cfg,
 				BeforeTest:        beforeTest(cfg),
@@ -93,6 +93,30 @@ func TestAcceptance(t *testing.T) {
 			},
 		},
 	})
+}
+
+// acceptanceConnector is Connector with sources that act as if Conduit created
+// them for each Open without a position. The SDK acceptance tests open a new
+// source with no position and never call LifecycleOnCreated, which Conduit
+// calls before the first Open of a new connector; without it the source
+// refuses the Open as a restart before the first ack (#186).
+func acceptanceConnector() sdk.Connector {
+	c := Connector
+	c.NewSource = func() sdk.Source { return firstStartSource{Source: source.NewSource()} }
+
+	return c
+}
+
+type firstStartSource struct{ sdk.Source }
+
+func (s firstStartSource) Open(ctx context.Context, pos opencdc.Position) error {
+	if len(pos) == 0 {
+		if err := s.LifecycleOnCreated(ctx, nil); err != nil {
+			return err
+		}
+	}
+
+	return s.Source.Open(ctx, pos)
 }
 
 // beforeTest creates new table before each test.

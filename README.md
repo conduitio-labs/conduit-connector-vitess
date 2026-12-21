@@ -107,6 +107,25 @@ absorbs this. With `snapshot: false` and no saved position, the source starts at
 opens, read the same way as for the snapshot; if that read fails the source stops with
 `vitess.source.gtid_capture_failed`.
 
+#### Restart before the first acknowledgement
+
+Conduit saves a source position only when a record is acknowledged. A pipeline that stops before its first
+acknowledgement (a destination that fails from the start, a crash, a deploy while the table is quiet) restarts with no
+position, and the start point of the earlier run is gone. Starting again from the present would lose changes: with
+`snapshot: false` every insert, update and delete made since the earlier run started, and with the snapshot on every delete
+made since then (the second snapshot does not see deleted rows). So the source tells a first start from a restart: Conduit
+calls the connector's `LifecycleOnCreated` once, when a new connector starts for the first time, and not again on a restart.
+An open with no position that did not follow it is refused with `vitess.source.start_position_lost` (path `snapshot`). To
+continue, reset the source deliberately (see [Resetting a position](#resetting-a-position)): delete and recreate the source
+connector, and know what the reset recovers.
+
+The connector cannot see whether Conduit stored that the connector has started. Conduit stores it within about a second
+of the first start (its persister delay); a crash inside that window makes the next start look like a first start again.
+
+Upgrading from v0.2.0: a pipeline that ran on v0.2.0 and never acknowledged a record restarts with no position and is
+refused; v0.2.0 would have started again from the present. Reset it deliberately. A pipeline with a saved position is not
+affected. Refs #186.
+
 ### Positions and upgrading from v0.1.x
 
 Positions carry a `version` (2 from v0.2.0). A snapshot position written by v0.1.x has no start GTID, so the source
@@ -135,7 +154,7 @@ A change-capture-only source can turn the snapshot on for the reset and leave it
 saved, the source resumes from it and does not snapshot again, whatever `snapshot` says.
 
 Error codes: `vitess.source.position_missing_gtid`, `vitess.source.snapshot_on_non_primary`, `vitess.source.position_current_gtid`, `vitess.source.invalid_address`, `vitess.source.invalid_tablet_type`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
-before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID), `vitess.source.key_column_missing` (an update without the key column, see [Updates that change the key](#updates-that-change-the-key)).
+before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID), `vitess.source.key_column_missing` (an update without the key column, see [Updates that change the key](#updates-that-change-the-key)), `vitess.source.start_position_lost` (a restart before the first acknowledgement, see [Restart before the first acknowledgement](#restart-before-the-first-acknowledgement)).
 
 ### Configuration Options
 

@@ -60,6 +60,11 @@ const (
 	// column in its row images, so the source cannot tell whether the update
 	// changed the key (and must delete the row under the old key, #187).
 	CodeKeyColumnMissing = "vitess.source.key_column_missing"
+	// CodeStartPositionLost is returned when the source opens without a saved
+	// position although it is not its first start: an earlier run was stopped
+	// before any record was acked, so the point it started from was not saved
+	// and starting again would skip changes (#186).
+	CodeStartPositionLost = "vitess.source.start_position_lost"
 )
 
 // CodedError is an error with a stable code and a suggested fix.

@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"google.golang.org/grpc/codes"
@@ -47,6 +48,10 @@ type Source struct {
 	// observe the iterator without racing the SDK's read-ahead.
 	wrapIterator func(Iterator) Iterator
 	config       Config
+	// created is set by LifecycleOnCreated: Conduit is starting this
+	// connector for the first time, so an Open without a position is a real
+	// first start and not a restart before the first ack.
+	created bool
 }
 
 // NewSource creates new instance of the Source.
@@ -59,10 +64,35 @@ func (s *Source) Config() sdk.SourceConfig {
 	return &s.config
 }
 
+// LifecycleOnCreated records that Conduit is starting this connector for the
+// first time. Conduit calls it after Configure and before Open, once in the
+// lifetime of a connector, on the same plugin instance as that Open; a restart
+// does not call it again.
+func (s *Source) LifecycleOnCreated(context.Context, config.Config) error {
+	s.created = true
+
+	return nil
+}
+
 // Open makes sure everything is prepared to read records.
+//
+// An Open without a position that is not the connector's first start is
+// refused with [iterator.CodeStartPositionLost]. Conduit saves a source
+// position only when a record is acked, so a restart before the first ack
+// opens with no position. An earlier run already chose its start point (the
+// GTID set of that Open, or the snapshot taken from it) and it is lost:
+// starting again from the present skips every change since then with
+// snapshot off, and every delete since then with snapshot on (#186).
 func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) (err error) {
+	// Invariant 3: a restart before the first ack never starts from the
+	// present. Fail closed; the operator resets deliberately.
+	// guard: start-position-lost-fails-closed tests=^(TestSource_Open_RestartWithoutPositionFailsClosed|TestSource_RestartBeforeFirstAckFailsClosed)$
+	if len(sdkPosition) == 0 && !s.created {
+		return startPositionLostError(s.config.Snapshot)
+	}
+
 	var position *iterator.Position
-	if sdkPosition != nil {
+	if len(sdkPosition) > 0 {
 		position, err = iterator.ParsePosition(sdkPosition)
 		if err != nil {
 			return fmt.Errorf("parse position: %w", err)
@@ -95,6 +125,29 @@ func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) (err er
 	}
 
 	return nil
+}
+
+// startPositionLostError is the refusal of an Open without a position that is
+// not the connector's first start.
+func startPositionLostError(snapshot bool) error {
+	lost := "change capture would start from the present and every insert, update and delete made since " +
+		"the earlier run started would never be delivered"
+	if snapshot {
+		lost = "the snapshot would run again and every delete made since the earlier run started would never be " +
+			"delivered, so rows deleted upstream could stay at the destination"
+	}
+
+	return &iterator.CodedError{
+		Code: iterator.CodeStartPositionLost,
+		Path: ConfigSnapshot,
+		Message: "the source has no saved position, but this is not its first start: an earlier run began " +
+			"reading and was stopped before any record was acknowledged, so its start point was not saved. " +
+			"Starting again, " + lost,
+		Fix: "reset the source deliberately: stop the pipeline, delete and recreate the source connector, and start it. " +
+			"With snapshot on (the default) the new connector re-reads the table, which recovers inserts and updates " +
+			"but not deletes made since the earlier run; with snapshot off it starts from the present. " +
+			"See \"Resetting a position\" in the README",
+	}
 }
 
 // Read fetches a record from an iterator.
