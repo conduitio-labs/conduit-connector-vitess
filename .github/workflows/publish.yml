@@ -31,7 +31,7 @@ jobs:
       resolved-identity: ${{ steps.publish.outputs.resolved-identity }}
       hashes: ${{ steps.hash.outputs.hashes }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The Action uploads signed assets with `gh release upload` (no create),
       # so the release must exist first. release.yml (GoReleaser) also creates
@@ -77,6 +77,8 @@ jobs:
     # Pinned to the ref that IS conduit's pkg/registry/trust.ExpectedBuilderID.
     # connector-publish-action's test/canary/generator_ref_test.go fails at PR
     # time if this ref ever drifts from that constant.
+    # Stays on a version tag, never a commit SHA: the generator verifies its own
+    # ref and rejects a SHA. v2.1.0 is the latest release of the generator.
     uses: slsa-framework/slsa-github-generator/.github/workflows/generator_generic_slsa3.yml@v2.1.0
     with:
       base64-subjects: ${{ needs.build.outputs.hashes }}
@@ -89,7 +91,7 @@ jobs:
       id-token: write   # this job's own cosign identity must resolve the same as build's
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # dry-run: assemble and check the index entry (identity resolution,
       # routing) without opening a PR on the registry. Community-tier entries
