@@ -82,6 +82,13 @@ linters:
       - third_party$
       - builtin$
       - examples$
+    rules:
+      # golangci-lint v2.12 (needed to lint the Go version the SDK requires)
+      # flags repeated literals and context-less calls in table-driven tests.
+      - path: _test\.go
+        linters:
+          - goconst
+          - noctx
 formatters:
   enable:
     - gofmt

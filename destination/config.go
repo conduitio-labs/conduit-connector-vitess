@@ -15,15 +15,17 @@
 package destination
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/config"
+	sdk "github.com/conduitio/conduit-connector-sdk"
 )
-
-//go:generate paramgen -output=paramgen.go Config
 
 // Config holds destination specific configurable values.
 type Config struct {
+	sdk.DefaultDestinationMiddleware
+
 	config.Config
 
 	// KeyColumn is a column name that is used to detect if the target table already contains the record.
@@ -34,10 +36,23 @@ type Config struct {
 }
 
 // Validate executes manual validations beyond what is defined in struct tags.
+// The SDK calls it after the configuration is parsed.
+func (c *Config) Validate(ctx context.Context) error {
+	if err := c.DefaultDestinationMiddleware.Validate(ctx); err != nil {
+		return err //nolint:wrapcheck // the SDK error carries its own context
+	}
+
+	if err := c.validate(); err != nil {
+		return fmt.Errorf("error validating configuration: %w", err)
+	}
+
+	return nil
+}
+
 func (c *Config) validate() error {
 	if len(c.KeyColumn) > 64 {
 		return fmt.Errorf("%s value must be less than or equal to %d", ConfigKeyColumn, 64)
 	}
 
-	return c.Config.Validate() //nolint:wrapcheck,staticcheck // not needed here
+	return c.Config.Validate() //nolint:wrapcheck // not needed here
 }

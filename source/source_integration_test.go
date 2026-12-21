@@ -129,7 +129,7 @@ func TestSource_Snapshot_Success(t *testing.T) {
 
 	s := new(Source)
 
-	err = s.Configure(ctx, cfg)
+	err = configureSource(ctx, s, cfg)
 	is.NoErr(err)
 
 	// Start first time with nil position.
@@ -173,7 +173,6 @@ func TestSource_Snapshot_Continue(t *testing.T) {
 	tableName := "conduit_source_snapshot_integration_test_continue"
 
 	cfg := prepareConfig(t, tableName)
-	//nolint:goconst // no need to make it const.
 	cfg[ConfigKeyColumn] = "int_column,text_column"
 
 	err := prepareData(
@@ -188,7 +187,7 @@ func TestSource_Snapshot_Continue(t *testing.T) {
 
 	s := new(Source)
 
-	err = s.Configure(ctx, cfg)
+	err = configureSource(ctx, s, cfg)
 	is.NoErr(err)
 
 	// Start first time with nil position.
@@ -248,7 +247,7 @@ func TestSource_CDC_Success(t *testing.T) {
 
 	s := new(Source)
 
-	err = s.Configure(ctx, cfg)
+	err = configureSource(ctx, s, cfg)
 	is.NoErr(err)
 
 	// Start first time with nil position.
@@ -332,7 +331,7 @@ func TestSource_Snapshot_Empty_Table(t *testing.T) {
 
 	s := new(Source)
 
-	err = s.Configure(ctx, cfg)
+	err = configureSource(ctx, s, cfg)
 	is.NoErr(err)
 
 	// Start first time with nil position.
@@ -370,7 +369,7 @@ func TestSource_CDC_Empty_Table(t *testing.T) {
 
 	s := new(Source)
 
-	err = s.Configure(ctx, cfg)
+	err = configureSource(ctx, s, cfg)
 	is.NoErr(err)
 
 	// Start first time with non nil CDC position.

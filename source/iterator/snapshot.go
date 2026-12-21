@@ -143,7 +143,6 @@ func (s *snapshot) loadRecords(ctx context.Context) error {
 		selectDataset = selectDataset.Select(cols...)
 	}
 
-	//nolint:gosec // this is fine.
 	selectDataset = selectDataset.
 		From(s.table).
 		Order(goqu.C(s.orderingColumn).Asc()).

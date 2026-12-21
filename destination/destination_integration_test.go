@@ -58,7 +58,7 @@ func TestDestination_Write_Success_Insert(t *testing.T) {
 		is.NoErr(err)
 	})
 
-	err = d.Configure(ctx, cfg)
+	err = configureDestination(ctx, d, cfg)
 	is.NoErr(err)
 
 	err = d.Open(ctx)
@@ -107,7 +107,7 @@ func TestDestination_Write_Success_Update(t *testing.T) {
 		db.Close()
 	})
 
-	err = d.Configure(ctx, cfg)
+	err = configureDestination(ctx, d, cfg)
 	is.NoErr(err)
 
 	err = d.Open(ctx)
@@ -169,7 +169,7 @@ func TestDestination_Write_Success_UpdateKeyWithinPayload(t *testing.T) {
 		db.Close()
 	})
 
-	err = d.Configure(ctx, cfg)
+	err = configureDestination(ctx, d, cfg)
 	is.NoErr(err)
 
 	err = d.Open(ctx)
@@ -229,7 +229,7 @@ func TestDestination_Write_Success_Delete(t *testing.T) {
 		db.Close()
 	})
 
-	err = d.Configure(ctx, cfg)
+	err = configureDestination(ctx, d, cfg)
 	is.NoErr(err)
 
 	err = d.Open(ctx)
@@ -278,7 +278,7 @@ func TestDestination_Write_FailNonExistentColumn(t *testing.T) {
 		is.NoErr(err)
 	})
 
-	err = d.Configure(ctx, cfg)
+	err = configureDestination(ctx, d, cfg)
 	is.NoErr(err)
 
 	err = d.Open(ctx)

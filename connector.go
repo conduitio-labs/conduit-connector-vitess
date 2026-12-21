@@ -12,18 +12,30 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:generate conn-sdk-cli specgen
+
 // Package vitess implements Vitess connector for Conduit.
 // It provides both, a source and a destination Vitess connector.
 package vitess
 
 import (
+	_ "embed"
+
 	"github.com/conduitio-labs/conduit-connector-vitess/destination"
 	"github.com/conduitio-labs/conduit-connector-vitess/source"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
+//go:embed connector.yaml
+var specs string
+
+// version is set during the build process (i.e. the Makefile and the publish
+// workflow, with -X). It follows Go's convention for module versions: the
+// letter v followed by a semantic version.
+var version = "(devel)"
+
 var Connector = sdk.Connector{
-	NewSpecification: Specification,
+	NewSpecification: sdk.YAMLSpecification(specs, version),
 	NewSource:        source.NewSource,
 	NewDestination:   destination.NewDestination,
 }

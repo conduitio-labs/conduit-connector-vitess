@@ -144,7 +144,7 @@ func TestSource_Configure(t *testing.T) {
 			t.Parallel()
 
 			d := &Source{}
-			if err := d.Configure(context.Background(), tt.args.cfg); (err != nil) != tt.wantErr {
+			if err := configureSource(context.Background(), d, tt.args.cfg); (err != nil) != tt.wantErr {
 				t.Errorf("Source.Configure() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
