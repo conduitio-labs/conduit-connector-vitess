@@ -67,6 +67,27 @@ func execSQL(ctx context.Context, t *testing.T, cfg map[string]string, q string)
 	t.Fatalf("execute %q: %v", q, lastErr)
 }
 
+// execTx runs the statements in one transaction on a single vtgate session.
+func execTx(ctx context.Context, t *testing.T, cfg map[string]string, stmts ...string) {
+	t.Helper()
+
+	conn, err := vtgateconn.DialProtocol(ctx, grpcProtocol, cfg[ConfigAddress])
+	if err != nil {
+		t.Fatalf("dial vtgate: %v", err)
+	}
+	defer conn.Close()
+
+	session := conn.Session(
+		strings.Join([]string{cfg[ConfigKeyspace], cfg[ConfigTabletType]}, "@"),
+		&query.ExecuteOptions{IncludedFields: query.ExecuteOptions_ALL},
+	)
+	for _, q := range append(append([]string{"begin"}, stmts...), "commit") {
+		if _, err := session.Execute(ctx, q, nil); err != nil {
+			t.Fatalf("execute %q: %v", q, err)
+		}
+	}
+}
+
 // waitTableReadable polls until a streaming read of the table, in the shape of
 // the snapshot's own query (select * ... order by ... limit), succeeds. A table
 // that was just created fails with FAILED_PRECONDITION (the vschema is still
@@ -344,4 +365,59 @@ func TestSource_Open_LegacySnapshotPositionFailsClosed(t *testing.T) {
 			is.True(strings.Contains(err.Error(), "restart the snapshot"))
 		})
 	}
+}
+
+// Invariant 3: every row of a transaction is delivered (#171). The change
+// stream emits one ROW event per statement; only the last one used to be kept.
+// The transaction mixes a multi-row insert, an update and a delete, all of which
+// must arrive.
+//
+// guard: cdc-keeps-all-row-events tests=^TestSource_CDC_MultiStatementTransaction$
+func TestSource_CDC_MultiStatementTransaction(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	table := "conduit_cdc_multi_statement_tx"
+
+	cfg := prepareConfig(t, table)
+	cfg[ConfigSnapshot] = "false"
+	prepareGTIDTable(ctx, t, cfg, table)
+
+	s := new(Source)
+	is.NoErr(configureSource(ctx, s, cfg))
+	is.NoErr(s.Open(ctx, nil))
+	t.Cleanup(func() { _ = s.Teardown(ctx) })
+
+	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	// Sentinels prove the stream is running before the transaction starts. A
+	// stream started at "current" can begin after the first one is written, so
+	// write another until one arrives.
+	var ready bool
+	for id := 1000; id < 1020 && !ready; id++ {
+		execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (%d, 'sentinel')", table, id))
+
+		sentinelCtx, cancelSentinel := context.WithTimeout(readCtx, 5*time.Second)
+		_, missing := collect(sentinelCtx, t, s, seen{op: opencdc.OperationCreate, id: int64(id), text: "sentinel"})
+		cancelSentinel()
+		ready = len(missing) == 0
+	}
+	is.True(ready) // the change stream is running
+
+	execTx(ctx, t, cfg,
+		fmt.Sprintf("insert into %s (int_column, text_column) values (101, 'a'), (102, 'b'), (103, 'c')", table),
+		fmt.Sprintf("insert into %s (int_column, text_column) values (104, 'd')", table),
+		fmt.Sprintf("update %s set text_column = 'a2' where int_column = 101", table),
+		fmt.Sprintf("delete from %s where int_column = 102", table),
+	)
+
+	_, missing := collect(readCtx, t, s,
+		seen{op: opencdc.OperationCreate, id: 101, text: "a"},
+		seen{op: opencdc.OperationCreate, id: 102, text: "b"},
+		seen{op: opencdc.OperationCreate, id: 103, text: "c"},
+		seen{op: opencdc.OperationCreate, id: 104, text: "d"},
+		seen{op: opencdc.OperationUpdate, id: 101, text: "a2"},
+		seen{op: opencdc.OperationDelete, id: 102},
+	)
+	is.Equal(missing, []seen(nil)) // every statement of the transaction arrives
 }

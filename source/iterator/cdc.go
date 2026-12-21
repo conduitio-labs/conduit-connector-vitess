@@ -57,7 +57,10 @@ type cdc struct {
 	stopCh  chan struct{}
 	// failed is the error that stopped the stream, once the reader saw it.
 	// Only the goroutine that reads the iterator (HasNext, Next) touches it.
-	failed         error
+	failed error
+	// pendingRows are the ROW events of the transaction being read, in order;
+	// only the listen goroutine touches it.
+	pendingRows    []*binlogdata.VEvent
 	table          string
 	keyColumn      string
 	orderingColumn string
@@ -296,14 +299,16 @@ func (c *cdc) listen(ctx context.Context) {
 
 			received = true
 
-			var rowEvent *binlogdata.VEvent
-
 			for _, event := range events {
 				switch eventType := event.Type; {
-				case eventType == binlogdata.VEventType_VGTID && rowEvent != nil:
+				case eventType == binlogdata.VEventType_VGTID && len(c.pendingRows) > 0:
+					// The VGTID closes the transaction: every ROW event since
+					// the previous one belongs to it.
 					c.position.ShardGtids = event.Vgtid.ShardGtids
 
-					if err := c.processRowEvent(rowEvent); err != nil {
+					err := c.processRowEvents(c.pendingRows)
+					c.pendingRows = c.pendingRows[:0]
+					if err != nil {
 						sdk.Logger(ctx).Error().Str("err", err.Error()).Msg("process row event")
 						c.errCh <- fmt.Errorf("process row event: %w", err)
 
@@ -321,13 +326,30 @@ func (c *cdc) listen(ctx context.Context) {
 						continue
 					}
 
-					rowEvent = event
+					// Invariant 3: every row event of a transaction is kept
+					// until its VGTID. Keeping only the last one dropped the
+					// other statements' rows (#171). The list lives on the
+					// iterator, not in this loop, because a transaction can
+					// span several Recv calls.
+					// guard: cdc-keeps-all-row-events tests=^TestCDC_AllRowEventsOfATransactionAreDelivered$
+					c.pendingRows = append(c.pendingRows, event)
 
 				default:
 				}
 			}
 		}
 	}
+}
+
+// processRowEvents processes the row events of one transaction, in order.
+func (c *cdc) processRowEvents(events []*binlogdata.VEvent) error {
+	for _, event := range events {
+		if err := c.processRowEvent(event); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // streamError wraps an error of the VStream. A stream that fails before it
