@@ -56,6 +56,10 @@ const (
 	// or captured GTID, for example because the binary logs that hold it were
 	// purged.
 	CodeGTIDUnavailable = "vitess.source.gtid_unavailable"
+	// CodeKeyColumnMissing is returned when an update has no value for the key
+	// column in its row images, so the source cannot tell whether the update
+	// changed the key (and must delete the row under the old key, #187).
+	CodeKeyColumnMissing = "vitess.source.key_column_missing"
 )
 
 // CodedError is an error with a stable code and a suggested fix.

@@ -135,7 +135,7 @@ A change-capture-only source can turn the snapshot on for the reset and leave it
 saved, the source resumes from it and does not snapshot again, whatever `snapshot` says.
 
 Error codes: `vitess.source.position_missing_gtid`, `vitess.source.snapshot_on_non_primary`, `vitess.source.position_current_gtid`, `vitess.source.invalid_address`, `vitess.source.invalid_tablet_type`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
-before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID).
+before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID), `vitess.source.key_column_missing` (an update without the key column, see [Updates that change the key](#updates-that-change-the-key)).
 
 ### Configuration Options
 
@@ -160,6 +160,20 @@ before the snapshot), `vitess.source.gtid_unavailable` (the change stream could 
 
 If the `keyColumn` field is not provided, then the connector will attempt to look up the primary key column of the
 table. If that can't be determined it will use a value of the `orderingColumn` field.
+
+#### Updates that change the key
+
+An update that changes the value of the key column is delivered as two records: a **delete** of the old key, then a
+**create** of the new key (with the new row as its payload). A destination that upserts and deletes by key, such as the
+Vitess destination, removes the row under the old key and writes the new one. Before this, such an update was one
+`update` record whose key was the new key, and the row under the old key stayed at the destination (#187). An update
+that keeps the key is still one `update` record. The values are compared byte for byte, so a change that the column's
+collation calls equal (`'a'` to `'A'` under a case-insensitive collation) is also delivered as a delete and a create.
+
+In a sharded keyspace Vitess refuses to update a primary vindex column, so the key can change only in an unsharded
+keyspace or when `keyColumn` is not the primary vindex column. If an update has no value for the key column in its row
+images, the source cannot tell whether the key changed and stops with `vitess.source.key_column_missing` (path
+`keyColumn`); check that `keyColumn` names a column of the table and that the binary log row image is `FULL`.
 
 ### Columns
 
