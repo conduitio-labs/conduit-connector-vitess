@@ -86,8 +86,16 @@ Upgrading from v0.1.x:
 - A saved position can hold the GTID `current` for a shard that had no change before the pipeline stopped (v0.1.x
   started change capture at `current`, and vtgate replaces it only for a shard that has sent an event). Resuming from it
   would start that shard at the present and lose its writes made while the source was down, so the source now refuses it
-  with `vitess.source.position_current_gtid` (path `position.shard_gtids`). Reset the source's position and start again:
-  a snapshot-enabled source re-reads the table, a change-only source starts from the current GTID. Refs #176.
+  with `vitess.source.position_current_gtid` (path `position.shard_gtids`). Reset the position with the snapshot on; see
+  [Resetting a position](#resetting-a-position). Refs #176. This case comes from reading the vtgate source; it could not
+  be reproduced on vttestserver, where one mysqld serves every shard.
+- **The source reads ahead by default.** v0.1.x was built on connector SDK v0.12.0, whose source middleware set
+  `sdk.batch.size` to `0` when it was unset (passthrough: one `Read` per record). v0.2.0 is built on SDK v0.18.4, where the
+  default is `100`: the SDK reads up to 100 records ahead of Conduit. Records read ahead but not yet handed to Conduit are
+  dropped when the source stops and read again after a restart, because they were never acknowledged. To read one record
+  at a time as before, set `sdk.batch.size: "0"` and `sdk.batch.delay: "0"` on the source. In that mode a `Read` that
+  ignores context cancellation can still overlap `Teardown`
+  ([conduit-connector-sdk#453](https://github.com/ConduitIO/conduit-connector-sdk/issues/453)).
 
 ### Transactions and restarts
 
@@ -103,9 +111,28 @@ opens, read the same way as for the snapshot; if that read fails the source stop
 
 Positions carry a `version` (2 from v0.2.0). A snapshot position written by v0.1.x has no start GTID, so the source
 cannot tell where CDC must start and refuses it with `vitess.source.position_missing_gtid` instead of starting from
-"now". To recover, stop the pipeline, reset the source's position (delete and recreate the source connector) and start
-it: the snapshot reads the table again, which is safe because the destination upserts by key. Rows deleted upstream
-during the earlier snapshot are not removed from the destination. v0.1.x CDC positions are read unchanged.
+"now". Reset the position with the snapshot on; see [Resetting a position](#resetting-a-position). v0.1.x CDC positions
+without `current` are read unchanged.
+
+#### Resetting a position
+
+To reset, stop the pipeline, delete and recreate the source connector so it has no saved position, and start the
+pipeline. What the source then does depends on the snapshot setting:
+
+- **Snapshot on (the default): inserts and updates made while the pipeline was stopped are recovered; deletes made in
+  that window are not delivered.** With no saved position the source captures the executed GTID set, snapshots the
+  table and then starts change capture from that GTID set (`source/iterator/combined.go`, the
+  `params.Snapshot && (position == nil || ...)` case). Rows inserted or updated while the pipeline was stopped arrive in
+  the snapshot. Rows already at the destination arrive again, which the destination absorbs by upserting by key. Rows
+  deleted upstream before the snapshot stay at the destination, because no delete event is delivered for them. The
+  snapshot needs `tabletType: primary` (or `snapshot.allowReplicaLossWindow: true`, which accepts a loss window).
+- **Snapshot off (`snapshot: false`): every change made while the pipeline was stopped is lost.** With no saved
+  position, a change-capture-only source starts at the GTID set executed when it opens (the
+  `!params.Snapshot || ...` case). Inserts, updates and deletes made between the stop and that point are never
+  delivered. Use it only if you accept that loss.
+
+A change-capture-only source can turn the snapshot on for the reset and leave it on: once a change-capture position is
+saved, the source resumes from it and does not snapshot again, whatever `snapshot` says.
 
 Error codes: `vitess.source.position_missing_gtid`, `vitess.source.snapshot_on_non_primary`, `vitess.source.position_current_gtid`, `vitess.source.invalid_address`, `vitess.source.invalid_tablet_type`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
 before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID).
