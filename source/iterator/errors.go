@@ -14,7 +14,10 @@
 
 package iterator
 
-import "errors"
+import (
+	"errors"
+	"fmt"
+)
 
 var (
 	// ErrNoInitializedIterator occurs when the Combined iterator has no any initialized underlying iterators.
@@ -26,3 +29,51 @@ var (
 	// ErrStopped occurs when the [Combined] iterator is stopped while it switches to the cdc iterator.
 	ErrStopped = errors.New("combined iterator is stopped")
 )
+
+// Stable error codes of the source's start-position handling. They are public:
+// agents and runbooks match on them.
+const (
+	// CodePositionMissingGTID is returned when a saved snapshot position has no
+	// start GTID (it was written by v0.1.x, which resolved the CDC start after
+	// the snapshot). Continuing would start CDC from "now" and lose the writes
+	// made while the snapshot ran.
+	CodePositionMissingGTID = "vitess.source.position_missing_gtid"
+	// CodeGTIDCaptureFailed is returned when the per-shard GTID set could not be
+	// read before the snapshot started.
+	CodeGTIDCaptureFailed = "vitess.source.gtid_capture_failed"
+	// CodeGTIDUnavailable is returned when vtgate cannot stream from the saved
+	// or captured GTID, for example because the binary logs that hold it were
+	// purged.
+	CodeGTIDUnavailable = "vitess.source.gtid_unavailable"
+)
+
+// CodedError is an error with a stable code and a suggested fix.
+type CodedError struct {
+	Code    string
+	Message string
+	Fix     string
+	Err     error
+}
+
+// Error implements error.
+func (e *CodedError) Error() string {
+	s := fmt.Sprintf("%s: %s", e.Code, e.Message)
+	if e.Err != nil {
+		s += ": " + e.Err.Error()
+	}
+
+	return s + ". Fix: " + e.Fix
+}
+
+// Unwrap returns the underlying error.
+func (e *CodedError) Unwrap() error { return e.Err }
+
+// CodeOf returns the code of the first [CodedError] in err's chain, or "".
+func CodeOf(err error) string {
+	var ce *CodedError
+	if errors.As(err, &ce) {
+		return ce.Code
+	}
+
+	return ""
+}

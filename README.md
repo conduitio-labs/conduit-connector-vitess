@@ -47,8 +47,30 @@ This connector implements CDC features for Vitess by connecting to a VStream tha
 The connector in the CDC mode retrieves all the available shards from Vitess and tracks changes from all of them. If a
 reshard occurs, the connector will see the change and will listen for events from the new shards.
 
-> **Warning**
-> Changes that happen during a [snapshot](#snapshot-capture) are not captured.
+Changes made while a [snapshot](#snapshot-capture) runs are captured. Before the first snapshot read the connector
+reads the executed GTID set of every shard (`select @@global.gtid_executed`, from the configured `tabletType`) and keeps
+it in every snapshot position. When the snapshot is done, CDC starts from that GTID set, not from "now", so every change
+made during the snapshot is replayed after it. Delivery is **at least once**: a change the snapshot also read is
+delivered twice (once as a snapshot record, once as a change record), so the destination must upsert by key, which the
+Vitess destination does.
+
+The binary logs that hold the captured GTID must still exist when CDC starts. Raise `binlog_expire_logs_seconds` above
+the duration of the snapshot. If they were purged the source stops with `vitess.source.gtid_unavailable`; it never
+continues from a later point.
+
+With a `tabletType` other than `primary`, the GTID set is read from one tablet of that type and the snapshot may read
+from another that lags it; use `primary` when losing no change matters.
+
+### Positions and upgrading from v0.1.x
+
+Positions carry a `version` (2 from v0.2.0). A snapshot position written by v0.1.x has no start GTID, so the source
+cannot tell where CDC must start and refuses it with `vitess.source.position_missing_gtid` instead of starting from
+"now". To recover, stop the pipeline, reset the source's position (delete and recreate the source connector) and start
+it: the snapshot reads the table again, which is safe because the destination upserts by key. Rows deleted upstream
+during the earlier snapshot are not removed from the destination. v0.1.x CDC positions are read unchanged.
+
+Error codes: `vitess.source.position_missing_gtid`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
+before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID).
 
 ### Configuration Options
 

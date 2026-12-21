@@ -16,8 +16,8 @@ package iterator
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/columntypes"
@@ -29,7 +29,6 @@ import (
 	"vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/proto/vtgate"
-	"vitess.io/vitess/go/vt/vtctl/vtctlclient"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 
 	// we need the goqu/v9/dialect/mysql to work with the mysql dialect.
@@ -43,9 +42,6 @@ const (
 	defaultInitialGtid = "current"
 	// defaultVtctlCommandTimeout is the default action timeout for any vtctl command.
 	defaultVtctlCommandTimeout = time.Second * 5
-
-	// findAllShardsInKeyspaceCommand is a name for vtctl's FindAllShardsInKeyspace command.
-	findAllShardsInKeyspaceCommand = "FindAllShardsInKeyspace"
 )
 
 // cdc is an implementation of a CDC iterator for Vitess.
@@ -171,40 +167,17 @@ func (c *cdc) setupVStream(ctx context.Context, params cdcParams) error {
 	return nil
 }
 
-// findAllShardsInKeyspace executes a vtctl's FindAllShardsInKeyspace command, parses and returns the result.
+// findAllShardsInKeyspace returns the shards of keyspace as initial CDC
+// positions at "current". It is only used when the source runs without a
+// snapshot; a snapshot's start GTIDs come from [captureShardGtids].
 func (c *cdc) findAllShardsInKeyspace(ctx context.Context, address, keyspace string) ([]*binlogdata.ShardGtid, error) {
-	vtctlClient, err := vtctlclient.New(ctx, address)
+	shards, err := listShards(ctx, address, keyspace)
 	if err != nil {
-		return nil, fmt.Errorf("vtctlclient connect: %w", err)
-	}
-	defer vtctlClient.Close()
-
-	// for more details,
-	// see https://vitess.io/docs/14.0/reference/programs/vtctldclient/vtctldclient_findallshardsinkeyspace/
-	eventStream, err := vtctlClient.ExecuteVtctlCommand(
-		ctx, []string{findAllShardsInKeyspaceCommand, keyspace}, defaultVtctlCommandTimeout,
-	)
-	if err != nil {
-		return nil, fmt.Errorf("execute FindAllShardsInKeyspace vtctl command: %w", err)
+		return nil, err
 	}
 
-	event, err := eventStream.Recv()
-	if err != nil {
-		return nil, fmt.Errorf("receive FindAllShardsInKeyspace vtctl command result: %w", err)
-	}
-
-	eventStr := event.GetValue()
-	if eventStr == "" {
-		return nil, ErrFindAllShardsInKeyspaceReturnedNothing
-	}
-
-	shardsInfo := make(map[string]any)
-	if err := json.Unmarshal([]byte(eventStr), &shardsInfo); err != nil {
-		return nil, fmt.Errorf("unmarshal shards info: %w", err)
-	}
-
-	shardGtids := make([]*binlogdata.ShardGtid, 0, len(shardsInfo))
-	for shard := range shardsInfo {
+	shardGtids := make([]*binlogdata.ShardGtid, 0, len(shards))
+	for _, shard := range shards {
 		shardGtids = append(shardGtids, &binlogdata.ShardGtid{
 			Keyspace: keyspace,
 			Shard:    shard,
@@ -254,6 +227,8 @@ func (c *cdc) constructRuleFilter(table, orderingColumn string, columns []string
 // If the VStream encountered an error the method will send it to the errCh channel.
 // All the data are sent to the records channel.
 func (c *cdc) listen(ctx context.Context) {
+	received := false
+
 	for {
 		select {
 		case <-c.stopCh:
@@ -262,10 +237,12 @@ func (c *cdc) listen(ctx context.Context) {
 		default:
 			events, err := c.reader.Recv()
 			if err != nil {
-				c.errCh <- fmt.Errorf("read from vstream: %w", err)
+				c.errCh <- c.streamError(received, err)
 
 				return
 			}
+
+			received = true
 
 			var rowEvent *binlogdata.VEvent
 
@@ -299,6 +276,38 @@ func (c *cdc) listen(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// streamError wraps an error of the VStream. A stream that fails before it
+// delivered anything did not start from the GTID it was given; the most likely
+// cause is that the binary logs holding it were purged ("Cannot replicate
+// because the master purged required binary logs"). vtgate hands the client
+// that message only in its own log, so the error carries a code and says where
+// to look. Invariant 3: the source stops; it never continues from a later GTID.
+func (c *cdc) streamError(received bool, err error) error {
+	if received {
+		return fmt.Errorf("read from vstream: %w", err)
+	}
+
+	return &CodedError{
+		Code: CodeGTIDUnavailable,
+		Message: fmt.Sprintf("the change stream could not start from the saved GTID %s",
+			gtidsString(c.position.ShardGtids)),
+		Fix: "look for \"purged required binary logs\" in the vtgate and vttablet logs. If the binary logs were purged, " +
+			"restart the snapshot (reset the source's position) and raise the binary log retention " +
+			"(binlog_expire_logs_seconds) above the snapshot duration; otherwise check that vtgate is reachable",
+		Err: err,
+	}
+}
+
+// gtidsString formats the shard GTIDs for an error message.
+func gtidsString(gtids []*binlogdata.ShardGtid) string {
+	parts := make([]string, 0, len(gtids))
+	for _, g := range gtids {
+		parts = append(parts, g.GetShard()+"="+g.GetGtid())
+	}
+
+	return strings.Join(parts, ",")
 }
 
 // processRowEvent makes rows from the event.RowEvent.RowChanges trusted,
