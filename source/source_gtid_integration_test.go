@@ -15,6 +15,7 @@
 package source
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -30,6 +31,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/matryer/is"
+	"github.com/rs/zerolog"
 	"go.uber.org/goleak"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/proto/query"
@@ -723,7 +725,9 @@ func TestSource_Teardown_EndsPromptlyAndLeaksNothing(t *testing.T) { //nolint:pa
 // connector is reported as errored. The drain must still deliver every buffered
 // record first (invariant 3).
 //
-// guard: stop-error-is-context-canceled tests=^TestCDC_StopReasonDecidesWhetherItIsClean$
+// The guard behind it, stop-error-is-context-canceled, is marked at its
+// enforcement site (iterator.cdc.reportStopped) and its unit test
+// (TestCDC_StopReasonDecidesWhetherItIsClean); this test is the end-to-end check.
 func TestSource_Stop_PassthroughModeEndsCleanly(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
 	is := is.New(t)
 	ctx := context.Background()
@@ -842,7 +846,11 @@ func TestSource_Stop_PassthroughModeDuringSnapshotEndsCleanly(t *testing.T) { //
 	is.NoErr(src.Open(ctx, nil))
 	t.Cleanup(func() { _ = src.Teardown(ctx) })
 
-	readCtx, stop := context.WithCancel(ctx)
+	// A logger on the Read context: a stop is not a fault, so it must not log a
+	// Warn. The interrupted StreamExecute fails with gRPC Canceled.
+	var logs syncBuffer
+
+	readCtx, stop := context.WithCancel(zerolog.New(&logs).WithContext(ctx))
 	defer stop()
 
 	_, err := src.Read(readCtx)
@@ -860,6 +868,28 @@ func TestSource_Stop_PassthroughModeDuringSnapshotEndsCleanly(t *testing.T) { //
 	}
 	is.True(readErr != nil)
 	is.True(errors.Is(readErr, context.Canceled))
+	t.Logf("read error after the stop: %v", readErr)
+	is.Equal(strings.Count(logs.String(), `"level":"warn"`), 0) // a stop logs nothing
+}
+
+// syncBuffer is a bytes.Buffer that is safe to log into from any goroutine.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
 }
 
 // Default batching, for contrast (#178): the read-ahead runs on the Open
