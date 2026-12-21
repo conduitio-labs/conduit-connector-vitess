@@ -16,6 +16,7 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -97,7 +98,7 @@ func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) (err er
 func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 	hasNext, err := s.iterator.HasNext(ctx)
 	if err != nil {
-		return opencdc.Record{}, fmt.Errorf("has next: %w", err)
+		return opencdc.Record{}, readError(ctx, fmt.Errorf("has next: %w", err))
 	}
 
 	if !hasNext {
@@ -106,10 +107,25 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 
 	record, err := s.iterator.Next(ctx)
 	if err != nil {
-		return opencdc.Record{}, fmt.Errorf("get next record: %w", err)
+		return opencdc.Record{}, readError(ctx, fmt.Errorf("get next record: %w", err))
 	}
 
 	return record, nil
+}
+
+// readError marks a failure of a Read whose context was cancelled as such. The
+// SDK treats only context.Canceled as a clean stop of a source, and in
+// passthrough mode (sdk.batch.size 0) it cancels the Read context at Stop. A gRPC
+// call interrupted by that cancellation fails with a status error that does not
+// unwrap to context.Canceled, and would be reported as a failure of the source
+// (#178). The original error stays in the chain. A context that ended for
+// another reason (a deadline) keeps its own error, so a stall is not clean.
+func readError(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return errors.Join(err, ctxErr)
+	}
+
+	return err
 }
 
 // Ack does nothing. We don't need acks for the Snapshot or CDC iterators.

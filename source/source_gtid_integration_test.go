@@ -766,16 +766,21 @@ func TestSource_Stop_PassthroughModeEndsCleanly(t *testing.T) { //nolint:paralle
 		return opencdc.Record{}, errors.New("no record")
 	}
 
-	// The snapshot (3 rows), then the switch to CDC: a CDC record proves it.
+	// The snapshot, then the switch to CDC: a create record proves it. A row
+	// written during the snapshot can show up in both (at-least-once).
 	for i := 0; i < 3; i++ {
 		rec, err := next()
 		is.NoErr(err)
 		is.Equal(rec.Operation, opencdc.OperationSnapshot)
 	}
 	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (4, 'live')", table))
-	rec, err := next()
-	is.NoErr(err)
-	is.Equal(rec.Operation, opencdc.OperationCreate)
+	for {
+		rec, err := next()
+		is.NoErr(err)
+		if rec.Operation == opencdc.OperationCreate {
+			break
+		}
+	}
 
 	// Records buffered in the CDC iterator at the moment of Stop.
 	var buffered []string
@@ -810,4 +815,96 @@ func TestSource_Stop_PassthroughModeEndsCleanly(t *testing.T) { //nolint:paralle
 	is.True(errors.Is(drainErr, context.Canceled))
 	// Still a stop for this connector.
 	is.True(errors.Is(drainErr, iterator.ErrStopped))
+}
+
+// Passthrough mode, Stop during the snapshot: the read in flight is a gRPC call
+// that the cancellation interrupts. Its status error does not unwrap to
+// context.Canceled, so Read marks it (#178).
+func TestSource_Stop_PassthroughModeDuringSnapshotEndsCleanly(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	table := "conduit_stop_passthrough_snapshot"
+
+	cfg := prepareConfig(t, table)
+	cfg[ConfigBatchSize] = "1"
+	cfg["sdk.batch.size"] = "0"
+	cfg["sdk.batch.delay"] = "0"
+	prepareGTIDTable(ctx, t, cfg, table)
+
+	var values []string
+	for id := 1; id <= 3000; id++ {
+		values = append(values, fmt.Sprintf("(%d, 'v')", id))
+	}
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values %s", table, strings.Join(values, ",")))
+
+	src := NewSource()
+	is.NoErr(configureSource(ctx, src, cfg))
+	is.NoErr(src.Open(ctx, nil))
+	t.Cleanup(func() { _ = src.Teardown(ctx) })
+
+	readCtx, stop := context.WithCancel(ctx)
+	defer stop()
+
+	_, err := src.Read(readCtx)
+	is.NoErr(err)
+
+	stop()
+
+	// Reads on the cancelled context end with a clean-stop error (a buffered
+	// record may come first).
+	var readErr error
+	for range 100 {
+		if _, readErr = src.Read(readCtx); readErr != nil && !errors.Is(readErr, sdk.ErrBackoffRetry) {
+			break
+		}
+	}
+	is.True(readErr != nil)
+	is.True(errors.Is(readErr, context.Canceled))
+}
+
+// Default batching, for contrast (#178): the read-ahead runs on the Open
+// context, which is cancelled only at Teardown, so the stream outlives a Stop of
+// the read loop and Teardown ends it. Teardown returns without error and the
+// reads that follow neither fail nor hang.
+func TestSource_Stop_DefaultBatchingIsUnchanged(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	table := "conduit_stop_default_batching"
+
+	cfg := prepareConfig(t, table)
+	cfg[ConfigBatchSize] = "2"
+	prepareGTIDTable(ctx, t, cfg, table)
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (1, 'a'), (2, 'b'), (3, 'c')", table))
+
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	src := NewSource()
+	is.NoErr(configureSource(ctx, src, cfg))
+	is.NoErr(src.Open(ctx, nil))
+
+	readCtx, stop := context.WithCancel(ctx)
+	defer stop()
+
+	// Through the snapshot and the switch into CDC.
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (4, 'live')", table))
+	sawCDC := false
+	for i := 0; i < 200 && !sawCDC; i++ {
+		recs, err := src.ReadN(readCtx, 10)
+		if err != nil && !errors.Is(err, sdk.ErrBackoffRetry) {
+			t.Fatalf("read: %v", err)
+		}
+		for _, r := range recs {
+			sawCDC = sawCDC || r.Operation == opencdc.OperationCreate
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	is.True(sawCDC)
+
+	stop() // Stop of the read loop, then Teardown, as the engine does
+	is.NoErr(src.Teardown(ctx))
+
+	// What a read after Teardown reports is not a connector failure.
+	_, err := src.ReadN(ctx, 1)
+	is.True(err == nil || errors.Is(err, sdk.ErrBackoffRetry) || errors.Is(err, context.Canceled) ||
+		strings.Contains(err.Error(), "torn down") || strings.Contains(err.Error(), "stopped"))
 }

@@ -16,6 +16,7 @@ package iterator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -319,7 +320,7 @@ func (c *Combined) switchToCDCIterator(ctx context.Context) (*cdc, error) {
 	c.mu.Unlock()
 
 	if stopped {
-		return nil, ErrStopped
+		return nil, stoppedError(ctx)
 	}
 
 	newIter, err := c.newCDC(ctx, cdcParams{
@@ -345,7 +346,7 @@ func (c *Combined) switchToCDCIterator(ctx context.Context) (*cdc, error) {
 		c.mu.Unlock()
 
 		if stopped {
-			return nil, ErrStopped
+			return nil, stoppedError(ctx)
 		}
 
 		return nil, fmt.Errorf("init cdc iterator: %w", err)
@@ -361,7 +362,7 @@ func (c *Combined) switchToCDCIterator(ctx context.Context) (*cdc, error) {
 			return nil, fmt.Errorf("stop cdc iterator opened during stop: %w", err)
 		}
 
-		return nil, ErrStopped
+		return nil, stoppedError(ctx)
 	}
 
 	if err := c.snapshot.stop(ctx); err != nil {
@@ -442,4 +443,14 @@ func registerCustomVitessDialer(maxRetries int, retryTimeout time.Duration, user
 	}
 
 	vtgateconn.RegisterDialer(vitessProtocolName, grpcvtgateconn.Dial(grpcDialOptions...))
+}
+
+// stoppedError is [ErrStopped], joined with the context's error when the
+// context ended: the SDK treats only context.Canceled as a clean stop (#178).
+func stoppedError(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return errors.Join(ErrStopped, err)
+	}
+
+	return ErrStopped
 }

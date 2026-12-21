@@ -63,6 +63,7 @@ func newTeardownCDC(ctx context.Context, block bool) *cdc {
 		position: &Position{Mode: ModeCDC, Keyspace: "test", ShardGtids: testStartGtids()},
 		done:     streamCtx.Done(),
 		cancel:   cancel,
+		ctxErr:   streamCtx.Err,
 		table:    "users", keyColumn: "int_column", orderingColumn: "int_column",
 	}
 }
@@ -174,4 +175,54 @@ func TestCDC_StreamContextEndIsReportedToHasNext(t *testing.T) { //nolint:parall
 		time.Sleep(10 * time.Millisecond)
 	}
 	is.True(errors.Is(err, ErrStopped))
+}
+
+// Why the stream context ended decides how the stop looks to the SDK, which
+// treats only context.Canceled as clean (#178). A stop (cancel) is clean; a
+// deadline is not: a stream that ended on its own must still fail loudly.
+//
+// guard: stop-error-is-context-canceled tests=^TestCDC_StopReasonDecidesWhetherItIsClean$
+func TestCDC_StopReasonDecidesWhetherItIsClean(t *testing.T) { //nolint:paralleltest // goleak inspects the whole process
+	hasNextError := func(t *testing.T, c *cdc) error {
+		t.Helper()
+
+		go c.listen(context.Background())
+
+		for range 300 {
+			if _, err := c.HasNext(context.Background()); err != nil {
+				return err
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("HasNext never reported the end of the stream")
+
+		return nil
+	}
+
+	t.Run("cancelled is clean", func(t *testing.T) { //nolint:paralleltest // goleak inspects the whole process
+		is := is.New(t)
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+		ctx, cancel := context.WithCancel(context.Background())
+		c := newTeardownCDC(ctx, true)
+		cancel()
+
+		err := hasNextError(t, c)
+		is.True(errors.Is(err, ErrStopped))
+		is.True(errors.Is(err, context.Canceled))
+	})
+
+	t.Run("a deadline is not clean", func(t *testing.T) { //nolint:paralleltest // goleak inspects the whole process
+		is := is.New(t)
+		defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		c := newTeardownCDC(ctx, true)
+
+		err := hasNextError(t, c)
+		is.True(errors.Is(err, ErrStopped))
+		is.True(errors.Is(err, context.DeadlineExceeded))
+		is.True(!errors.Is(err, context.Canceled)) // the SDK reports this as a failure
+	})
 }
