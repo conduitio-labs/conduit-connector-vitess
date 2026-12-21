@@ -15,9 +15,11 @@
 package iterator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -411,7 +413,14 @@ func (c *cdc) processTransaction(rows []pendingRow, postGtids []*binlogdata.Shar
 	var changes []change
 	for _, row := range rows {
 		for _, rc := range row.event.RowEvent.RowChanges {
-			changes = append(changes, change{change: rc, fields: row.fields})
+			split, err := c.splitKeyChange(rc, row.fields)
+			if err != nil {
+				return err
+			}
+
+			for _, s := range split {
+				changes = append(changes, change{change: s, fields: row.fields})
+			}
 		}
 	}
 
@@ -448,6 +457,70 @@ func (c *cdc) processTransaction(rows []pendingRow, postGtids []*binlogdata.Shar
 	c.position.TxGtid, c.position.TxRow = "", 0
 
 	return nil
+}
+
+// splitKeyChange returns the changes to emit for one row change. An update
+// that changes the value of the key column becomes two changes: a delete of
+// the row under its old key, then a create under the new key. Every other
+// change is returned as it is.
+//
+// A record's Key is built from the row after the change, so a single update
+// record for a key change tells a destination that upserts by key to write the
+// new key and nothing about the old one: the row under the old key stays at the
+// destination for ever (#187). The delete comes first, so a destination that
+// applies records in order never holds both rows once the pair is applied, and
+// it is never the last record of its transaction, so an ack of the delete alone
+// resumes before the transaction and the create is replayed (invariants 2, 3).
+//
+// The values are compared byte for byte. A change that the column's collation
+// treats as equal ('a' to 'A' under a case-insensitive collation) is still
+// split: deleting and re-creating the row is correct either way, while missing
+// a key change leaves a stale row.
+func (c *cdc) splitKeyChange(rc *binlogdata.RowChange, fields []*query.Field) ([]*binlogdata.RowChange, error) {
+	if rc.Before == nil || rc.After == nil {
+		return []*binlogdata.RowChange{rc}, nil
+	}
+
+	keyIdx := slices.IndexFunc(fields, func(f *query.Field) bool { return f.Name == c.keyColumn })
+	before := sqltypes.MakeRowTrusted(fields, rc.Before)
+	after := sqltypes.MakeRowTrusted(fields, rc.After)
+
+	// Fail closed: without the key column in both images the connector cannot
+	// tell whether the key changed. The rule filter always selects the key
+	// column (constructRuleFilter), so this is not expected to happen.
+	// guard: key-change-undecidable-fails-closed tests=^TestCDC_KeyChangeWithoutKeyColumnFailsClosed$
+	if keyIdx < 0 || keyIdx >= len(before) || keyIdx >= len(after) {
+		return nil, &CodedError{
+			Code: CodeKeyColumnMissing,
+			Path: "keyColumn",
+			Message: fmt.Sprintf("an update on table %s has no value for the key column %q in its row images, "+
+				"so the source cannot tell whether it changed the key", c.table, c.keyColumn),
+			Fix: "set keyColumn to a column of the table (its name is case-sensitive here) " +
+				"and make sure the binary log row image is FULL (binlog_row_image=FULL)",
+		}
+	}
+
+	// Invariant 6: a key-changing update never reaches the destination as an
+	// upsert of the new key alone.
+	// guard: key-change-emits-delete-of-old-key tests=^(TestCDC_KeyChangingUpdateDeletesTheOldKey|TestSource_CDC_KeyChangeRemovesTheOldRow)$
+	if sameValue(before[keyIdx], after[keyIdx]) {
+		return []*binlogdata.RowChange{rc}, nil
+	}
+
+	return []*binlogdata.RowChange{
+		{Before: rc.Before},
+		{After: rc.After},
+	}, nil
+}
+
+// sameValue reports whether a and b are the same SQL value: both NULL, or both
+// not NULL with the same type and bytes.
+func sameValue(a, b sqltypes.Value) bool {
+	if a.IsNull() || b.IsNull() {
+		return a.IsNull() && b.IsNull()
+	}
+
+	return a.Type() == b.Type() && bytes.Equal(a.Raw(), b.Raw())
 }
 
 // pendingRow is a ROW event waiting for the VGTID that closes its transaction,
