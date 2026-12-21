@@ -60,6 +60,8 @@ type cdc struct {
 	// cancelled; nil (never closes) for an iterator built without one.
 	done   <-chan struct{}
 	cancel context.CancelFunc
+	// ctxErr returns why the stream context ended (nil while it is live).
+	ctxErr func() error
 	// failed is the error that stopped the stream, once the reader saw it.
 	// Only the goroutine that reads the iterator (HasNext, Next) touches it.
 	failed error
@@ -102,6 +104,7 @@ func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
 		position:       params.Position,
 		done:           streamCtx.Done(),
 		cancel:         cancel,
+		ctxErr:         streamCtx.Err,
 	}
 
 	// Invariant 2: change capture starts at an explicit GTID. "current" in a
@@ -596,11 +599,27 @@ func (c *cdc) isDone() bool {
 	}
 }
 
-// reportStopped hands ErrStopped to the reader without blocking: the stream
-// ended because its context did, and a HasNext after that must say so.
+// reportStopped hands the reason the stream ended to the reader without
+// blocking: the stream context ended, and a HasNext after that must say so.
+//
+// The error is [ErrStopped] joined with the context's error. The SDK treats
+// only context.Canceled as a clean stop of a source (conduit-connector-sdk
+// runRead): in passthrough mode (sdk.batch.size 0) it reads on a context it
+// cancels at Stop, the stream lives on that context, and a bare ErrStopped made
+// a graceful stop look like a failure (#178). A context that ended for another
+// reason (a deadline) keeps its own error, which the SDK reports as a failure:
+// a stream that stopped without a stop must not look like a clean one.
 func (c *cdc) reportStopped() {
+	err := ErrStopped
+	if c.ctxErr != nil {
+		if ctxErr := c.ctxErr(); ctxErr != nil {
+			// guard: stop-error-is-context-canceled tests=^TestCDC_StopReasonDecidesWhetherItIsClean$
+			err = errors.Join(ErrStopped, ctxErr)
+		}
+	}
+
 	select {
-	case c.errCh <- ErrStopped:
+	case c.errCh <- err:
 	default:
 	}
 }
