@@ -122,8 +122,14 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 // passthrough mode (sdk.batch.size 0) it cancels the Read context at Stop. A gRPC
 // call interrupted by that cancellation fails with a status error that does not
 // unwrap to context.Canceled, and would be reported as a failure of the source
-// (#178). The original error stays in the chain. A context that ended for
-// another reason (a deadline) keeps its own error, so a stall is not clean.
+// (#178). The original error stays in the chain.
+//
+// Only a context that this source's stop cancelled (ctx.Err() is
+// context.Canceled) makes a clean stop. A context that ended for another
+// reason (a deadline) keeps its own error, so a stall is not clean, and the
+// result must not unwrap to context.Canceled even when err does: the SDK would
+// take it for a clean stop and report nothing (#182). Such an err is kept as
+// text, not wrapped.
 //
 // The SDK returns nil for a Canceled Read without logging, so a real fault that
 // coincides with a stop would vanish. Unless the error is part of the stop
@@ -134,8 +140,18 @@ func readError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		// guard: stop-warn-only-for-a-fault tests=^TestReadError_LogsAFaultThatCoincidesWithAStop$
 		if !isPartOfStop(ctxErr, err) {
-			sdk.Logger(ctx).Warn().Err(err).
-				Msg("read failed while the source was stopping; treated as a stop")
+			msg := "read failed while the source was stopping; treated as a stop"
+			if !errors.Is(ctxErr, context.Canceled) {
+				msg = "read failed after its context ended without a stop; reported as a failure"
+			}
+			sdk.Logger(ctx).Warn().Err(err).Msg(msg)
+		}
+
+		// Invariant 3: a Read that ended by deadline is a failure, never a
+		// clean stop, whatever the error it failed with unwraps to.
+		// guard: deadline-read-is-not-a-clean-stop tests=^TestReadError_DeadlineIsNeverACleanStop$
+		if !errors.Is(ctxErr, context.Canceled) && errors.Is(err, context.Canceled) {
+			return fmt.Errorf("%w: %s", ctxErr, err.Error())
 		}
 
 		// guard: stop-read-error-is-context-canceled tests=^TestSource_Stop_PassthroughModeDuringSnapshotEndsCleanly$
@@ -150,19 +166,24 @@ func readError(ctx context.Context, err error) error {
 // stop signal, a context cancellation, or the gRPC Canceled status of a call
 // that our own cancellation interrupted (the snapshot's StreamExecute).
 //
-// A gRPC Canceled counts only when ctxErr is context.Canceled, that is, when
+// Nothing is part of a stop unless ctxErr is context.Canceled, that is, unless
 // this source cancelled the Read context itself. On a context that ended any
-// other way (a deadline) it could be a server-side cancel, which must be
-// logged, and on a live context readError is not reached at all, so a
-// server-side cancel there is returned as the real error it is.
+// other way (a deadline) there was no stop: a stop signal, a cancellation or a
+// gRPC Canceled there (which could be a server-side cancel) must be logged
+// (#182). On a live context readError is not reached at all, so a server-side
+// cancel there is returned as the real error it is.
 func isPartOfStop(ctxErr, err error) bool {
+	// guard: grpc-canceled-quiet-only-on-own-stop tests=^(TestReadError_LogsAFaultThatCoincidesWithAStop|TestReadError_DeadlineIsNeverACleanStop)$
+	if !errors.Is(ctxErr, context.Canceled) {
+		return false
+	}
+
 	// guard: stop-signal-is-not-warned tests=^TestReadError_LogsAFaultThatCoincidesWithAStop$
 	if errors.Is(err, iterator.ErrStopped) || errors.Is(err, context.Canceled) {
 		return true
 	}
 
-	// guard: grpc-canceled-quiet-only-on-own-stop tests=^TestReadError_LogsAFaultThatCoincidesWithAStop$
-	return errors.Is(ctxErr, context.Canceled) && isGRPCCanceled(err)
+	return isGRPCCanceled(err)
 }
 
 // isGRPCCanceled reports whether err carries a Canceled status, either a plain
