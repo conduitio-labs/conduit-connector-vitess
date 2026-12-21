@@ -50,10 +50,13 @@ type cdc struct {
 	// fields contains all fields that vstream returns,
 	// fields can change, for example, the field type can change,
 	// and storing the fields here we can handle this.
-	fields         []*query.Field
-	records        chan opencdc.Record
-	errCh          chan error
-	stopCh         chan struct{}
+	fields  []*query.Field
+	records chan opencdc.Record
+	errCh   chan error
+	stopCh  chan struct{}
+	// failed is the error that stopped the stream, once the reader saw it.
+	// Only the goroutine that reads the iterator (HasNext, Next) touches it.
+	failed         error
 	table          string
 	keyColumn      string
 	orderingColumn string
@@ -108,17 +111,62 @@ func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
 }
 
 // HasNext returns a bool indicating whether the iterator has the next record to return or not.
+//
+// It reports a failure of the stream as well. The SDK reads a source by calling
+// HasNext and only then Next, and an error that only Next returned would never
+// be seen: the stream would be dead, HasNext would say false for ever, and Read
+// would back off for ever instead of failing (invariant 3).
 func (c *cdc) HasNext(context.Context) (bool, error) {
-	return len(c.records) > 0, nil
+	// Records that arrived before the failure are delivered first.
+	if len(c.records) > 0 {
+		return true, nil
+	}
+
+	// guard: cdc-hasnext-reports-stream-error tests=^TestCombined_HasNextReportsStreamError$
+	if err := c.streamFailure(); err != nil {
+		return false, err
+	}
+
+	return false, nil
+}
+
+// streamFailure returns the error that stopped the stream, if any. The error
+// is kept, so every later call returns it too: the stream never comes back.
+func (c *cdc) streamFailure() error {
+	if c.failed != nil {
+		return c.failed
+	}
+
+	select {
+	case err := <-c.errCh:
+		c.failed = err
+
+		return err
+	default:
+		return nil
+	}
 }
 
 // Next returns the next record.
 func (c *cdc) Next(ctx context.Context) (opencdc.Record, error) {
+	// Records that arrived before a failure come out before the failure.
+	select {
+	case record := <-c.records:
+		return record, nil
+	default:
+	}
+
+	if c.failed != nil {
+		return opencdc.Record{}, c.failed
+	}
+
 	select {
 	case <-ctx.Done():
 		return opencdc.Record{}, ctx.Err()
 
 	case err := <-c.errCh:
+		c.failed = err
+
 		return opencdc.Record{}, err
 
 	case record := <-c.records:

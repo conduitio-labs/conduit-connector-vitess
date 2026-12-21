@@ -93,11 +93,13 @@ type CombinedParams struct {
 	Columns        []string
 	BatchSize      int
 	Snapshot       bool
-	Username       string
-	Password       string
-	MaxRetries     int
-	RetryTimeout   time.Duration
-	Position       *Position
+	// AllowReplicaLossWindow accepts a snapshot on a non-primary tablet type.
+	AllowReplicaLossWindow bool
+	Username               string
+	Password               string
+	MaxRetries             int
+	RetryTimeout           time.Duration
+	Position               *Position
 }
 
 // NewCombined creates new instance of the Combined.
@@ -119,6 +121,13 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 			newCDC:         newCDC,
 		}
 	)
+
+	// Invariant 3: a snapshot on a tablet that can lag the one the start GTID
+	// is read from can lose changes, so it is refused unless opted in.
+	// guard: snapshot-non-primary-refused tests=^TestNewCombined_SnapshotTabletType$
+	if err := checkSnapshotTabletType(ctx, params); err != nil {
+		return nil, err
+	}
 
 	// Invariant 2: a saved position without a start GTID is refused before
 	// anything is opened, never resumed with CDC from "now".
@@ -145,7 +154,7 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 			// Invariant 3: capture the start GTID before the first snapshot
 			// read. CDC starts from it, so the writes made while the snapshot
 			// runs are replayed instead of lost.
-			// guard: gtid-captured-before-snapshot tests=^TestCombined_StartGTIDCapturedBeforeSnapshot$
+			// guard: gtid-captured-before-snapshot tests=^TestSource_Snapshot_ChangesDuringSnapshotArrive$
 			combined.startGtids, err = combined.captureGtids(ctx, params.TabletType)
 			if err != nil {
 				_ = combined.closeConn()

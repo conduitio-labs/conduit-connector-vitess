@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +28,7 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/matryer/is"
+	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 )
@@ -63,6 +65,45 @@ func execSQL(ctx context.Context, t *testing.T, cfg map[string]string, q string)
 		}
 	}
 	t.Fatalf("execute %q: %v", q, lastErr)
+}
+
+// waitTableReadable polls until a streaming read of the table, in the shape of
+// the snapshot's own query (select * ... order by ... limit), succeeds. A table
+// that was just created fails with FAILED_PRECONDITION (the vschema is still
+// loading, or "schema tracking required" for select * ... order by); the source's first snapshot read does not retry that, so a test
+// that opens the source too early fails for a reason that has nothing to do
+// with what it checks.
+func waitTableReadable(ctx context.Context, t *testing.T, cfg map[string]string, table string) {
+	t.Helper()
+
+	conn, err := vtgateconn.DialProtocol(ctx, grpcProtocol, cfg[ConfigAddress])
+	if err != nil {
+		t.Fatalf("dial vtgate: %v", err)
+	}
+	defer conn.Close()
+
+	session := conn.Session(
+		strings.Join([]string{cfg[ConfigKeyspace], cfg[ConfigTabletType]}, "@"),
+		&query.ExecuteOptions{IncludedFields: query.ExecuteOptions_ALL},
+	)
+
+	var lastErr error
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		var stream sqltypes.ResultStream
+		if stream, lastErr = session.StreamExecute(ctx, "select * from "+table+" order by "+cfg[ConfigOrderingColumn]+" asc limit 2", nil); lastErr != nil {
+			continue
+		}
+
+		for {
+			if _, lastErr = stream.Recv(); lastErr != nil {
+				break
+			}
+		}
+		if errors.Is(lastErr, io.EOF) {
+			return
+		}
+	}
+	t.Fatalf("table %s not readable after 30s: %v", table, lastErr)
 }
 
 // seen is a change that reached the test through the source.
@@ -120,6 +161,7 @@ func prepareGTIDTable(ctx context.Context, t *testing.T, cfg map[string]string, 
 	// A table left behind by an aborted run.
 	_ = clearData(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType], table)
 	is.NoErr(prepareData(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType], table, true))
+	waitTableReadable(ctx, t, cfg, table)
 	t.Cleanup(func() {
 		_ = clearData(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType], table)
 	})
@@ -149,6 +191,13 @@ func TestSource_Snapshot_ChangesDuringSnapshotArrive(t *testing.T) { //nolint:pa
 	is.NoErr(s.Open(ctx, nil))
 	t.Cleanup(func() { _ = s.Teardown(ctx) })
 
+	// Writes made after Open and before the first snapshot read: the captured
+	// GTID must already be behind them (the capture happens in Open, before the
+	// first batch is loaded). A delete of a row the snapshot has not read yet
+	// is visible only to a change stream that starts at the captured GTID.
+	execSQL(ctx, t, cfg, fmt.Sprintf("update %s set text_column = 'early' where int_column = 4", table))
+	execSQL(ctx, t, cfg, fmt.Sprintf("delete from %s where int_column = 6", table))
+
 	// The first batch (rows 1 and 2) is loaded; the cursor is past them.
 	first, err := s.Read(ctx)
 	is.NoErr(err)
@@ -167,6 +216,8 @@ func TestSource_Snapshot_ChangesDuringSnapshotArrive(t *testing.T) { //nolint:pa
 		seen{op: opencdc.OperationUpdate, id: 1, text: "changed"},
 		seen{op: opencdc.OperationDelete, id: 2},
 		seen{op: opencdc.OperationDelete, id: 3},
+		seen{op: opencdc.OperationUpdate, id: 4, text: "early"},
+		seen{op: opencdc.OperationDelete, id: 6},
 	)
 	is.Equal(missing, []seen(nil)) // every change made during the snapshot arrives
 }

@@ -26,7 +26,10 @@ const (
 	ConfigPassword       = "password"
 	ConfigRetryTimeout   = "retryTimeout"
 	ConfigSnapshot       = "snapshot"
-	ConfigTable          = "table"
-	ConfigTabletType     = "tabletType"
-	ConfigUsername       = "username"
+
+	// ConfigSnapshotAllowReplicaLossWindow opts in to a snapshot on a non-primary tablet.
+	ConfigSnapshotAllowReplicaLossWindow = "snapshot.allowReplicaLossWindow"
+	ConfigTable                          = "table"
+	ConfigTabletType                     = "tabletType"
+	ConfigUsername                       = "username"
 )

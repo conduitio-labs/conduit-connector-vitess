@@ -82,10 +82,15 @@ func (p *Position) checkStartGTID() error {
 		return nil
 	}
 
+	origin := fmt.Sprintf("it has position version %d and no shard_gtids", p.Version)
+	if p.Version < PositionVersion {
+		origin = "it was written by connector v0.1.x, which did not save the start GTID"
+	}
+
 	return &CodedError{
 		Code: CodePositionMissingGTID,
-		Message: fmt.Sprintf("the saved %s position has no start GTID (position version %d, written by connector v0.1.x); "+
-			"resuming would start change capture from now and lose the writes made while the snapshot ran", p.Mode, p.Version),
+		Message: fmt.Sprintf("the saved %s position has no start GTID (%s); "+
+			"resuming would start change capture from now and lose the writes made while the snapshot ran", p.Mode, origin),
 		Fix: "restart the snapshot: stop the pipeline and reset the source's position (delete and recreate the source connector), " +
 			"then start it. The destination upserts by key, so re-reading the table is safe; rows deleted upstream " +
 			"during the earlier snapshot are not removed from the destination",

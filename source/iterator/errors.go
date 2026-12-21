@@ -38,6 +38,10 @@ const (
 	// the snapshot). Continuing would start CDC from "now" and lose the writes
 	// made while the snapshot ran.
 	CodePositionMissingGTID = "vitess.source.position_missing_gtid"
+	// CodeSnapshotOnNonPrimary is returned when a snapshot is configured with a
+	// tablet type other than an explicit primary and the loss window was not
+	// accepted.
+	CodeSnapshotOnNonPrimary = "vitess.source.snapshot_on_non_primary"
 	// CodeGTIDCaptureFailed is returned when the per-shard GTID set could not be
 	// read before the snapshot started.
 	CodeGTIDCaptureFailed = "vitess.source.gtid_capture_failed"
@@ -52,12 +56,17 @@ type CodedError struct {
 	Code    string
 	Message string
 	Fix     string
-	Err     error
+	// Path is the configuration parameter the error is about, if any.
+	Path string
+	Err  error
 }
 
 // Error implements error.
 func (e *CodedError) Error() string {
 	s := fmt.Sprintf("%s: %s", e.Code, e.Message)
+	if e.Path != "" {
+		s += fmt.Sprintf(" (config %q)", e.Path)
+	}
 	if e.Err != nil {
 		s += ": " + e.Err.Error()
 	}

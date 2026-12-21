@@ -21,6 +21,7 @@ import (
 	"sort"
 	"strings"
 
+	sdk "github.com/conduitio/conduit-connector-sdk"
 	"vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/vtctl/vtctlclient"
@@ -93,7 +94,12 @@ func captureShardGtids(
 ) ([]*binlogdata.ShardGtid, error) {
 	shards, err := listShards(ctx, address, keyspace)
 	if err != nil {
-		return nil, gtidCaptureError(keyspace, err)
+		return nil, gtidCaptureError(keyspace, "address", err)
+	}
+
+	if len(shards) == 0 {
+		// An empty set would leave every position without a start GTID.
+		return nil, gtidCaptureError(keyspace, "keyspace", fmt.Errorf("keyspace %q has no shards", keyspace))
 	}
 
 	gtids := make([]*binlogdata.ShardGtid, 0, len(shards))
@@ -104,11 +110,11 @@ func captureShardGtids(
 
 		result, err := session.Execute(ctx, queryGTIDExecuted, nil)
 		if err != nil {
-			return nil, gtidCaptureError(keyspace, fmt.Errorf("shard %s: %w", shard, err))
+			return nil, gtidCaptureError(keyspace, "tabletType", fmt.Errorf("shard %s: %w", shard, err))
 		}
 
 		if len(result.Rows) != 1 || len(result.Rows[0]) != 1 {
-			return nil, gtidCaptureError(keyspace, fmt.Errorf("shard %s: unexpected result of %q", shard, queryGTIDExecuted))
+			return nil, gtidCaptureError(keyspace, "tabletType", fmt.Errorf("shard %s: unexpected result of %q", shard, queryGTIDExecuted))
 		}
 
 		gtids = append(gtids, &binlogdata.ShardGtid{
@@ -127,12 +133,59 @@ func normalizeGTIDSet(s string) string {
 	return strings.NewReplacer("\n", "", "\r", "", " ", "").Replace(s)
 }
 
-func gtidCaptureError(keyspace string, err error) error {
+func gtidCaptureError(keyspace, path string, err error) error {
 	return &CodedError{
+		Path:    path,
 		Code:    CodeGTIDCaptureFailed,
 		Message: fmt.Sprintf("could not read the current GTID of keyspace %q before the snapshot", keyspace),
 		Fix: "check that vtgate and vtctld are reachable at the configured address and that the connector's user may run " +
 			"\"select @@global.gtid_executed\" on the primary or replica tablets; the source does not start without a start GTID",
 		Err: err,
+	}
+}
+
+// snapshotRuns reports whether opening with these params reads a snapshot: a
+// fresh start, or a resume of a snapshot position. A CDC position never does.
+func snapshotRuns(params CombinedParams) bool {
+	return params.Snapshot && (params.Position == nil || params.Position.Mode == ModeSnapshot)
+}
+
+// checkSnapshotTabletType refuses a snapshot whose tablet type is not an
+// explicit primary. An empty tabletType counts as not primary: VTGate fills it
+// from its own configurable default. CDC-only pipelines (snapshot off, or
+// resuming CDC) may use any tablet type.
+//
+// VTGate picks a random healthy tablet per query and treats a replica up to 30
+// seconds behind as healthy, so the captured GTID and the snapshot batches can
+// come from tablets at different binlog positions; changes between them are
+// lost. allowReplicaLossWindow accepts that, loudly.
+func checkSnapshotTabletType(ctx context.Context, params CombinedParams) error {
+	if !snapshotRuns(params) || strings.EqualFold(params.TabletType, "primary") {
+		return nil
+	}
+
+	shown := params.TabletType
+	if shown == "" {
+		shown = "(empty, VTGate default)"
+	}
+
+	if params.AllowReplicaLossWindow {
+		sdk.Logger(ctx).Warn().
+			Str("tabletType", shown).
+			Msg("snapshot on a non-primary tablet type: changes made while the snapshot starts can be lost " +
+				"(snapshot.allowReplicaLossWindow is set); VTGate may read the start GTID and the snapshot " +
+				"batches from different tablets, and a replica up to 30s behind counts as healthy")
+
+		return nil
+	}
+
+	return &CodedError{
+		Code: CodeSnapshotOnNonPrimary,
+		Path: "tabletType",
+		Message: fmt.Sprintf("the snapshot is enabled with tabletType %s; VTGate reads from a random healthy tablet "+
+			"of that type, so the start GTID and the snapshot batches can come from tablets at different binlog "+
+			"positions and changes in between are lost", shown),
+		Fix: "set tabletType: primary, or disable the snapshot (snapshot: false), or set " +
+			"snapshot.allowReplicaLossWindow: true and accept the loss window",
 	}
 }

@@ -15,6 +15,7 @@
 package source
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
@@ -92,5 +93,30 @@ func TestConfigValidate(t *testing.T) {
 				t.Errorf("Validate() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+func TestConfig_AllowReplicaLossWindowParses(t *testing.T) {
+	t.Parallel()
+
+	base := map[string]string{
+		ConfigAddress: "localhost:15999", ConfigTable: "t", ConfigKeyspace: "k", ConfigOrderingColumn: "id",
+	}
+
+	def := &Source{}
+	if err := configureSource(context.Background(), def, base); err != nil {
+		t.Fatal(err)
+	}
+	if def.config.SnapshotAllowReplicaLossWindow {
+		t.Fatal("the opt-in must default to false")
+	}
+
+	base[ConfigSnapshotAllowReplicaLossWindow] = "true"
+	set := &Source{}
+	if err := configureSource(context.Background(), set, base); err != nil {
+		t.Fatal(err)
+	}
+	if !set.config.SnapshotAllowReplicaLossWindow {
+		t.Fatal("snapshot.allowReplicaLossWindow=true was not parsed")
 	}
 }

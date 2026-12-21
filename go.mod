@@ -8,6 +8,7 @@ require (
 	github.com/conduitio/conduit-connector-sdk v0.18.3
 	github.com/doug-martin/goqu/v9 v9.19.0
 	github.com/matryer/is v1.4.1
+	github.com/rs/zerolog v1.35.1
 	go.uber.org/goleak v1.3.0
 	go.uber.org/mock v0.6.0
 	google.golang.org/grpc v1.86.0
@@ -81,7 +82,6 @@ require (
 	github.com/prometheus/client_model v0.6.1 // indirect
 	github.com/prometheus/common v0.59.1 // indirect
 	github.com/prometheus/procfs v0.15.1 // indirect
-	github.com/rs/zerolog v1.35.1 // indirect
 	github.com/sagikazarmark/locafero v0.6.0 // indirect
 	github.com/sagikazarmark/slog-shim v0.1.0 // indirect
 	github.com/samber/lo v1.53.0 // indirect

@@ -42,6 +42,14 @@ type Config struct {
 	// Snapshot determines whether or not the connector will take a snapshot
 	// of the entire collection before starting CDC mode.
 	Snapshot bool `json:"snapshot" default:"true"`
+	// SnapshotAllowReplicaLossWindow lets a snapshot run with a tabletType
+	// other than primary. It accepts a window in which changes can be lost:
+	// VTGate picks a random healthy tablet for every query, and a replica up
+	// to 30 seconds behind counts as healthy, so the GTID captured before the
+	// snapshot and the snapshot batches can come from tablets at different
+	// points in the binlog. Changes between them are neither in the snapshot
+	// nor replayed by change capture. Leave it false unless that is acceptable.
+	SnapshotAllowReplicaLossWindow bool `json:"snapshot.allowReplicaLossWindow" default:"false"`
 }
 
 // Validate executes manual validations beyond what is defined in struct tags.

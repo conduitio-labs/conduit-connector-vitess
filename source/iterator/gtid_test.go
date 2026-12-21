@@ -15,14 +15,17 @@
 package iterator
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/matryer/is"
+	"github.com/rs/zerolog"
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/query"
@@ -181,4 +184,149 @@ func TestNormalizeGTIDSet(t *testing.T) {
 	is := is.New(t)
 
 	is.Equal(normalizeGTIDSet("aaaa:1-5,\nbbbb:1-3"), "aaaa:1-5,bbbb:1-3")
+}
+
+// Invariant 3: a stream that failed makes Read fail, it does not make it back
+// off for ever. The SDK calls HasNext first and Next only when HasNext says
+// true, so the error must come out of HasNext. This drives the iterator the way
+// Source.Read does.
+//
+// guard: cdc-hasnext-reports-stream-error tests=^TestCombined_HasNextReportsStreamError$
+func TestCombined_HasNextReportsStreamError(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+	ctx := context.Background()
+
+	c := &cdc{
+		reader:   failingReader{err: errors.New("Code: UNKNOWN")},
+		errCh:    make(chan error, 1),
+		stopCh:   make(chan struct{}, 1),
+		records:  make(chan opencdc.Record, 1),
+		position: &Position{Mode: ModeCDC, ShardGtids: testStartGtids()},
+	}
+	combined := &Combined{cdc: c}
+	go c.listen(ctx)
+
+	var err error
+	for range 500 { // wait for the stream to fail, like Read's backoff loop
+		var hasNext bool
+		hasNext, err = combined.HasNext(ctx)
+		if err != nil {
+			break
+		}
+		is.True(!hasNext)
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	is.Equal(CodeOf(err), CodeGTIDUnavailable)
+
+	// The stream does not come back: every later call fails too.
+	_, err = combined.HasNext(ctx)
+	is.Equal(CodeOf(err), CodeGTIDUnavailable)
+}
+
+// Records that arrived before the failure are delivered before the error.
+func TestCDC_HasNextDeliversRecordsBeforeTheError(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+	ctx := context.Background()
+
+	c := &cdc{errCh: make(chan error, 1), records: make(chan opencdc.Record, 1)}
+	c.records <- opencdc.Record{}
+	c.errCh <- errors.New("boom")
+
+	hasNext, err := c.HasNext(ctx)
+	is.NoErr(err)
+	is.True(hasNext)
+	_, err = c.Next(ctx)
+	is.NoErr(err)
+
+	_, err = c.HasNext(ctx)
+	is.True(err != nil)
+}
+
+func TestPosition_MissingGTIDMessageNamesTheRealOrigin(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	v1 := (&Position{Mode: ModeSnapshot}).checkStartGTID()
+	is.True(strings.Contains(v1.Error(), "connector v0.1.x"))
+
+	v2 := (&Position{Version: PositionVersion, Mode: ModeSnapshot}).checkStartGTID()
+	is.True(!strings.Contains(v2.Error(), "v0.1.x"))
+	is.True(strings.Contains(v2.Error(), "no shard_gtids"))
+}
+
+func TestCodedError_NamesTheConfigPath(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	err := gtidCaptureError("ks", "tabletType", errors.New("x"))
+	is.True(strings.Contains(err.Error(), `(config "tabletType")`))
+	is.Equal(CodeOf(err), CodeGTIDCaptureFailed)
+}
+
+// Invariant 3: a snapshot on a tablet type that can lag is refused before
+// anything is dialed (the address below is unreachable on purpose).
+//
+// guard: snapshot-non-primary-refused tests=^TestNewCombined_SnapshotTabletType$
+func TestNewCombined_SnapshotTabletType(t *testing.T) {
+	t.Parallel()
+
+	cdcPos := &Position{Version: PositionVersion, Mode: ModeCDC, ShardGtids: testStartGtids()}
+
+	tests := []struct {
+		name    string
+		params  CombinedParams
+		refused bool
+	}{
+		{"empty tablet type, snapshot on", CombinedParams{Snapshot: true}, true},
+		{"replica, snapshot on", CombinedParams{Snapshot: true, TabletType: "replica"}, true},
+		{"rdonly, snapshot on", CombinedParams{Snapshot: true, TabletType: "rdonly"}, true},
+		{"replica, snapshot off", CombinedParams{TabletType: "replica"}, false},
+		{"empty, snapshot off", CombinedParams{}, false},
+		{"replica, resuming CDC", CombinedParams{Snapshot: true, TabletType: "replica", Position: cdcPos}, false},
+		{"replica, opt-in", CombinedParams{Snapshot: true, TabletType: "replica", AllowReplicaLossWindow: true}, false},
+		{"primary, snapshot on", CombinedParams{Snapshot: true, TabletType: "primary"}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			is := is.New(t)
+
+			err := checkSnapshotTabletType(context.Background(), tt.params)
+			if !tt.refused {
+				is.NoErr(err)
+
+				return
+			}
+
+			is.Equal(CodeOf(err), CodeSnapshotOnNonPrimary)
+			var ce *CodedError
+			is.True(errors.As(err, &ce))
+			is.Equal(ce.Path, "tabletType")
+			is.True(strings.Contains(ce.Fix, "tabletType: primary"))
+			is.True(strings.Contains(ce.Fix, "snapshot.allowReplicaLossWindow"))
+
+			// NewCombined itself refuses, before it dials.
+			tt.params.Address = "127.0.0.1:1"
+			_, err = NewCombined(context.Background(), tt.params)
+			is.Equal(CodeOf(err), CodeSnapshotOnNonPrimary)
+		})
+	}
+}
+
+func TestCheckSnapshotTabletType_OptInWarns(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+
+	var buf bytes.Buffer
+	logger := zerolog.New(&buf)
+	ctx := logger.WithContext(context.Background())
+
+	is.NoErr(checkSnapshotTabletType(ctx, CombinedParams{
+		Snapshot: true, TabletType: "replica", AllowReplicaLossWindow: true,
+	}))
+	is.True(strings.Contains(buf.String(), "warn"))
+	is.True(strings.Contains(buf.String(), "allowReplicaLossWindow"))
 }
