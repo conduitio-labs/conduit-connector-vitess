@@ -119,12 +119,13 @@ without `current` are read unchanged.
 To reset, stop the pipeline, delete and recreate the source connector so it has no saved position, and start the
 pipeline. What the source then does depends on the snapshot setting:
 
-- **Snapshot on (the default): no change is skipped.** With no saved position the source captures the executed GTID set,
-  snapshots the table and then starts change capture from that GTID set (`source/iterator/combined.go`, the
+- **Snapshot on (the default): inserts and updates made while the pipeline was stopped are recovered; deletes made in
+  that window are not delivered.** With no saved position the source captures the executed GTID set, snapshots the
+  table and then starts change capture from that GTID set (`source/iterator/combined.go`, the
   `params.Snapshot && (position == nil || ...)` case). Rows inserted or updated while the pipeline was stopped arrive in
-  the snapshot. Rows already at the destination arrive again, which the destination absorbs by upserting by key. **Rows
-  deleted upstream before the snapshot are not removed from the destination**: no delete event is delivered for them.
-  The snapshot needs `tabletType: primary` (or `snapshot.allowReplicaLossWindow: true`, which accepts a loss window).
+  the snapshot. Rows already at the destination arrive again, which the destination absorbs by upserting by key. Rows
+  deleted upstream before the snapshot stay at the destination, because no delete event is delivered for them. The
+  snapshot needs `tabletType: primary` (or `snapshot.allowReplicaLossWindow: true`, which accepts a loss window).
 - **Snapshot off (`snapshot: false`): every change made while the pipeline was stopped is lost.** With no saved
   position, a change-capture-only source starts at the GTID set executed when it opens (the
   `!params.Snapshot || ...` case). Inserts, updates and deletes made between the stop and that point are never
