@@ -92,16 +92,14 @@ func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
 		position:       params.Position,
 	}
 
-	if cdc.position == nil {
-		shardGtids, err := cdc.findAllShardsInKeyspace(ctx, params.Address, params.Keyspace)
-		if err != nil {
-			return nil, fmt.Errorf("find all shards in keyspace %q: %w", params.Keyspace, err)
-		}
-
-		cdc.position = &Position{
-			Mode:       ModeCDC,
-			Keyspace:   params.Keyspace,
-			ShardGtids: shardGtids,
+	// Invariant 2: change capture starts at an explicit GTID. "current" in a
+	// position resumes from whatever "current" is after a restart (#172, #176),
+	// so there is no fallback to it: a caller without a position is a bug.
+	if cdc.position == nil || len(cdc.position.ShardGtids) == 0 {
+		return nil, &CodedError{
+			Code:    CodePositionMissingGTID,
+			Message: "the change stream needs a start position with a GTID for every shard, and got none",
+			Fix:     "this is a bug in the connector: report it with the pipeline configuration",
 		}
 	}
 
@@ -220,27 +218,6 @@ func (c *cdc) setupVStream(ctx context.Context, params cdcParams) error {
 	c.reader = reader
 
 	return nil
-}
-
-// findAllShardsInKeyspace returns the shards of keyspace as initial CDC
-// positions at "current". It is only used when the source runs without a
-// snapshot; a snapshot's start GTIDs come from [captureShardGtids].
-func (c *cdc) findAllShardsInKeyspace(ctx context.Context, address, keyspace string) ([]*binlogdata.ShardGtid, error) {
-	shards, err := listShards(ctx, address, keyspace)
-	if err != nil {
-		return nil, err
-	}
-
-	shardGtids := make([]*binlogdata.ShardGtid, 0, len(shards))
-	for _, shard := range shards {
-		shardGtids = append(shardGtids, &binlogdata.ShardGtid{
-			Keyspace: keyspace,
-			Shard:    shard,
-			Gtid:     defaultInitialGtid,
-		})
-	}
-
-	return shardGtids, nil
 }
 
 // constructRuleFilter constructs an SQL query for the binlogdata.Filter.Rules.
@@ -407,6 +384,7 @@ func (c *cdc) processTransaction(rows []pendingRow, postGtids []*binlogdata.Shar
 			c.position.ShardGtids = postGtids
 		}
 
+		// guard: cdc-record-positions-unique tests=^TestCDC_EveryRecordHasADistinctPosition$
 		// tx_gtid and tx_row make the position of every record unique: the
 		// resume GTIDs of the records on either side of a transaction boundary,
 		// or of one row changed twice in a transaction, can be equal, and

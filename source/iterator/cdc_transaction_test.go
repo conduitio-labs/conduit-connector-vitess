@@ -291,3 +291,23 @@ func TestPosition_CurrentGTIDIsRefused(t *testing.T) {
 		})
 	}
 }
+
+// Change capture has no fallback to "current": without a start position with
+// GTIDs it fails closed before it touches the network.
+func TestNewCDC_RequiresAStartPosition(t *testing.T) {
+	t.Parallel()
+
+	for name, pos := range map[string]*Position{
+		"nil":            nil,
+		"no shard gtids": {Mode: ModeCDC, Keyspace: "test"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := newCDC(context.Background(), cdcParams{Position: pos})
+			if CodeOf(err) != CodePositionMissingGTID {
+				t.Fatalf("want %s, got %v", CodePositionMissingGTID, err)
+			}
+		})
+	}
+}

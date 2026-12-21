@@ -545,8 +545,12 @@ func TestSource_CDC_MultiRowEventOnOneShard(t *testing.T) { //nolint:paralleltes
 	is.NoErr(s.Open(ctx, nil))
 	t.Cleanup(func() { _ = s.Teardown(ctx) })
 
+	// The three-row update is one ROW event; the second statement, on the same
+	// shard, follows it, so the multi-row event is not the last one of the
+	// transaction and a listener that keeps only the last event drops it.
 	execTx(ctx, t, cfg,
-		fmt.Sprintf("update %s set text_column = 'x' where int_column in (201, 202, 203)", table))
+		fmt.Sprintf("update %s set text_column = 'x' where int_column in (201, 202, 203)", table),
+		fmt.Sprintf("update %s set text_column = 'y' where int_column = 201", table))
 
 	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
@@ -555,6 +559,7 @@ func TestSource_CDC_MultiRowEventOnOneShard(t *testing.T) { //nolint:paralleltes
 		seen{op: opencdc.OperationUpdate, id: 201, text: "x"},
 		seen{op: opencdc.OperationUpdate, id: 202, text: "x"},
 		seen{op: opencdc.OperationUpdate, id: 203, text: "x"},
+		seen{op: opencdc.OperationUpdate, id: 201, text: "y"},
 	)
 	is.Equal(missing, []seen(nil))
 }
