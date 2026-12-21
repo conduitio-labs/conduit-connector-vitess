@@ -24,6 +24,7 @@ import (
 
 	"google.golang.org/grpc"
 	"vitess.io/vitess/go/vt/grpcclient"
+	"vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/vtgate/grpcvtgateconn"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
@@ -64,6 +65,10 @@ type Combined struct {
 	cdc      *cdc
 	stopped  bool
 
+	// startGtids is the per-shard GTID set captured before the snapshot began
+	// (or read back from the saved position). The switch to CDC starts from it.
+	startGtids []*binlogdata.ShardGtid
+
 	// newCDC opens the CDC iterator; a field so a test can stand in for vtgate.
 	newCDC func(context.Context, cdcParams) (*cdc, error)
 
@@ -88,11 +93,13 @@ type CombinedParams struct {
 	Columns        []string
 	BatchSize      int
 	Snapshot       bool
-	Username       string
-	Password       string
-	MaxRetries     int
-	RetryTimeout   time.Duration
-	Position       *Position
+	// AllowReplicaLossWindow accepts a snapshot on a non-primary tablet type.
+	AllowReplicaLossWindow bool
+	Username               string
+	Password               string
+	MaxRetries             int
+	RetryTimeout           time.Duration
+	Position               *Position
 }
 
 // NewCombined creates new instance of the Combined.
@@ -115,6 +122,22 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 		}
 	)
 
+	// Invariant 3: a snapshot on a tablet that can lag the one the start GTID
+	// is read from can lose changes, so it is refused unless opted in.
+	// guard: snapshot-non-primary-refused tests=^TestNewCombined_SnapshotTabletType$
+	if err := checkSnapshotTabletType(ctx, params); err != nil {
+		return nil, err
+	}
+
+	// Invariant 2: a saved position without a start GTID is refused before
+	// anything is opened, never resumed with CDC from "now".
+	// guard: position-missing-gtid-fails-closed tests=^TestSource_Open_LegacySnapshotPositionFailsClosed$
+	if params.Position != nil {
+		if err := params.Position.checkStartGTID(); err != nil {
+			return nil, err
+		}
+	}
+
 	combined.conn, err = vtgateconn.DialProtocol(ctx, vitessProtocolName, combined.address)
 	if err != nil {
 		return nil, fmt.Errorf("vtgateconn dial: %w", err)
@@ -127,6 +150,21 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 
 	switch position := params.Position; {
 	case params.Snapshot && (position == nil || position.Mode == ModeSnapshot):
+		if position == nil {
+			// Invariant 3: capture the start GTID before the first snapshot
+			// read. CDC starts from it, so the writes made while the snapshot
+			// runs are replayed instead of lost.
+			// guard: gtid-captured-before-snapshot tests=^TestSource_Snapshot_ChangesDuringSnapshotArrive$
+			combined.startGtids, err = combined.captureGtids(ctx, params.TabletType)
+			if err != nil {
+				_ = combined.closeConn()
+
+				return nil, err
+			}
+		} else {
+			combined.startGtids = position.ShardGtids
+		}
+
 		combined.snapshot, err = newSnapshot(snapshotParams{
 			Conn:           combined.conn,
 			Keyspace:       params.Keyspace,
@@ -137,6 +175,7 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 			Columns:        params.Columns,
 			BatchSize:      params.BatchSize,
 			Position:       params.Position,
+			StartGtids:     combined.startGtids,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("init snapshot iterator: %w", err)
@@ -275,6 +314,11 @@ func (c *Combined) switchToCDCIterator(ctx context.Context) (*cdc, error) {
 		KeyColumn:      c.keyColumn,
 		OrderingColumn: c.orderingColumn,
 		Columns:        c.columns,
+		// Invariant 3: CDC starts from the GTID captured before the snapshot,
+		// not from "current", so the changes made during the snapshot are
+		// replayed.
+		// guard: switch-starts-cdc-at-start-gtid tests=^TestCombined_SwitchStartsCDCAtStartGTID$
+		Position: &Position{Mode: ModeCDC, Keyspace: c.keyspace, ShardGtids: c.startGtids},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("init cdc iterator: %w", err)
@@ -301,6 +345,20 @@ func (c *Combined) switchToCDCIterator(ctx context.Context) (*cdc, error) {
 	c.snapshot = nil
 
 	return newIter, nil
+}
+
+// captureGtids reads the executed GTID of every shard, see [captureShardGtids].
+func (c *Combined) captureGtids(ctx context.Context, tabletType string) ([]*binlogdata.ShardGtid, error) {
+	return captureShardGtids(ctx, c.conn, c.address, c.keyspace, tabletType)
+}
+
+// closeConn closes the vtgate connection.
+func (c *Combined) closeConn() error {
+	if c.conn != nil {
+		c.conn.Close()
+	}
+
+	return nil
 }
 
 // getKeyColumn first looks at the c.keyColumn and returns it if it's not empty,

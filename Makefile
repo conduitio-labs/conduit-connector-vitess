@@ -2,12 +2,24 @@
 
 VERSION=$(shell git describe --tags --dirty --always)
 
+# The vttestserver of test/docker-compose.yml (its vtgate gRPC port).
+VITESS_ADDRESS ?= localhost:33575
+# The integration tests that run in CI. The older integration and acceptance
+# tests stay skipped (VITESS_ADDRESS unset in the run above): they fail on main
+# for reasons unrelated to this, so enabling them would turn CI red. These guard
+# the start-GTID capture (#163) and must not be skipped.
+GTID_TESTS = ^TestSource_(Snapshot_ChangesDuringSnapshotArrive|RestartAfterSwitchBeforeFirstCDCAck)$$
+
 build:
 	go build -ldflags "-X 'github.com/conduitio-labs/conduit-connector-vitess.version=${VERSION}'" -o conduit-connector-vitess cmd/connector/main.go
 
 test:
 	docker compose -f test/docker-compose.yml up --quiet-pull -d --wait
 	go test $(GOTEST_FLAGS) ./...; ret=$$?; \
+		if [ $$ret -eq 0 ]; then \
+			echo "start-GTID tests (#163): against the vttestserver above"; \
+			VITESS_ADDRESS=$(VITESS_ADDRESS) go test $(GOTEST_FLAGS) -run '$(GTID_TESTS)' ./source; ret=$$?; \
+		fi; \
 		docker compose -f test/docker-compose.yml down; \
 		exit $$ret
 

@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/config"
+	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
@@ -42,6 +43,14 @@ type Config struct {
 	// Snapshot determines whether or not the connector will take a snapshot
 	// of the entire collection before starting CDC mode.
 	Snapshot bool `json:"snapshot" default:"true"`
+	// SnapshotAllowReplicaLossWindow lets a snapshot run with a tabletType
+	// other than primary. It accepts a window in which changes can be lost:
+	// VTGate picks a random healthy tablet for every query, and a replica up
+	// to 30 seconds behind counts as healthy, so the GTID captured before the
+	// snapshot and the snapshot batches can come from tablets at different
+	// points in the binlog. Changes between them are neither in the snapshot
+	// nor replayed by change capture. Leave it false unless that is acceptable.
+	SnapshotAllowReplicaLossWindow bool `json:"snapshot.allowReplicaLossWindow" default:"false"`
 }
 
 // Validate executes manual validations beyond what is defined in struct tags.
@@ -51,7 +60,43 @@ func (c *Config) Validate(ctx context.Context) error {
 		return err //nolint:wrapcheck // the SDK error carries its own context
 	}
 
+	// Run the shared validation here as well: the destination does, the source
+	// did not (#169), so address and tabletType were never checked and
+	// tabletType never defaulted to primary as documented.
+	if err := c.validateShared(); err != nil {
+		return err
+	}
+
 	if err := c.validate(); err != nil {
+		return fmt.Errorf("error validating configuration: %w", err)
+	}
+
+	return nil
+}
+
+// validateShared applies the documented tabletType default (primary when
+// omitted or empty, lower-cased otherwise) and runs the checks shared with the
+// destination. address and tabletType errors are coded and name the config path.
+func (c *Config) validateShared() error {
+	if !config.ValidAddress(c.Address) {
+		return &iterator.CodedError{
+			Code: iterator.CodeInvalidAddress, Path: ConfigAddress,
+			Message: fmt.Sprintf("address %q is not in the form hostname:port", c.Address),
+			Fix:     "set address to the VTGate gRPC address, for example localhost:15991",
+		}
+	}
+
+	tabletType, ok := config.NormalizeTabletType(c.TabletType)
+	if !ok {
+		return &iterator.CodedError{
+			Code: iterator.CodeInvalidTabletType, Path: ConfigTabletType,
+			Message: fmt.Sprintf("unknown tablet type %q", c.TabletType),
+			Fix:     "set tabletType to a Vitess tablet type: primary, replica or rdonly",
+		}
+	}
+	c.TabletType = tabletType
+
+	if err := c.Config.Validate(); err != nil {
 		return fmt.Errorf("error validating configuration: %w", err)
 	}
 

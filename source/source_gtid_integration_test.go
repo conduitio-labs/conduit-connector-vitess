@@ -1,0 +1,347 @@
+// Copyright © 2026 Meroxa, Inc.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package source
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
+	"github.com/conduitio/conduit-commons/opencdc"
+	sdk "github.com/conduitio/conduit-connector-sdk"
+	"github.com/matryer/is"
+	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/proto/query"
+	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
+)
+
+// Tests for conduit-connector-vitess#163: the CDC start GTID is captured before
+// the snapshot reads and travels in the snapshot position. They run against the
+// vttestserver of test/docker-compose.yml (VITESS_ADDRESS) and are skipped
+// without it, except the position test, which needs no server.
+
+// execSQL runs one statement against vtgate, retrying while the vschema of a
+// table that was just created is still loading.
+func execSQL(ctx context.Context, t *testing.T, cfg map[string]string, q string) {
+	t.Helper()
+
+	conn, err := vtgateconn.DialProtocol(ctx, grpcProtocol, cfg[ConfigAddress])
+	if err != nil {
+		t.Fatalf("dial vtgate: %v", err)
+	}
+	defer conn.Close()
+
+	session := conn.Session(
+		strings.Join([]string{cfg[ConfigKeyspace], cfg[ConfigTabletType]}, "@"),
+		&query.ExecuteOptions{IncludedFields: query.ExecuteOptions_ALL},
+	)
+
+	var lastErr error
+	// Retry only while the vschema of a table that was just created loads.
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+		if _, lastErr = session.Execute(ctx, q, nil); lastErr == nil {
+			return
+		}
+		if !strings.Contains(lastErr.Error(), "FAILED_PRECONDITION") {
+			break
+		}
+	}
+	t.Fatalf("execute %q: %v", q, lastErr)
+}
+
+// waitTableReadable polls until a streaming read of the table, in the shape of
+// the snapshot's own query (select * ... order by ... limit), succeeds. A table
+// that was just created fails with FAILED_PRECONDITION (the vschema is still
+// loading, or "schema tracking required" for select * ... order by); the source's first snapshot read does not retry that, so a test
+// that opens the source too early fails for a reason that has nothing to do
+// with what it checks.
+func waitTableReadable(ctx context.Context, t *testing.T, cfg map[string]string, table string) {
+	t.Helper()
+
+	conn, err := vtgateconn.DialProtocol(ctx, grpcProtocol, cfg[ConfigAddress])
+	if err != nil {
+		t.Fatalf("dial vtgate: %v", err)
+	}
+	defer conn.Close()
+
+	session := conn.Session(
+		strings.Join([]string{cfg[ConfigKeyspace], cfg[ConfigTabletType]}, "@"),
+		&query.ExecuteOptions{IncludedFields: query.ExecuteOptions_ALL},
+	)
+
+	var lastErr error
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		var stream sqltypes.ResultStream
+		if stream, lastErr = session.StreamExecute(ctx, "select * from "+table+" order by "+cfg[ConfigOrderingColumn]+" asc limit 2", nil); lastErr != nil {
+			continue
+		}
+
+		for {
+			if _, lastErr = stream.Recv(); lastErr != nil {
+				break
+			}
+		}
+		if errors.Is(lastErr, io.EOF) {
+			return
+		}
+	}
+	t.Fatalf("table %s not readable after 90s: %v", table, lastErr)
+}
+
+// seen is a change that reached the test through the source.
+type seen struct {
+	op   opencdc.Operation
+	id   int64
+	text string
+}
+
+// collect reads from s until every wanted change was seen, or ctx is done.
+func collect(ctx context.Context, t *testing.T, s *Source, want ...seen) (got []seen, missing []seen) {
+	t.Helper()
+
+	pending := map[seen]bool{}
+	for _, w := range want {
+		pending[w] = true
+	}
+
+	for len(pending) > 0 {
+		rec, err := readWithRetry(ctx, t, s, time.Second)
+		if err != nil {
+			break
+		}
+
+		var id struct {
+			ID int64 `json:"int_column"`
+		}
+		_ = json.Unmarshal(rec.Key.Bytes(), &id)
+
+		var after struct {
+			Text string `json:"text_column"`
+		}
+		if rec.Payload.After != nil {
+			_ = json.Unmarshal(rec.Payload.After.Bytes(), &after)
+		}
+
+		c := seen{op: rec.Operation, id: id.ID, text: after.Text}
+		got = append(got, c)
+		delete(pending, c)
+		// A snapshot record is a create-shaped read of the row; match the
+		// operation the test waits for only.
+	}
+
+	for w := range pending {
+		missing = append(missing, w)
+	}
+
+	return got, missing
+}
+
+func prepareGTIDTable(ctx context.Context, t *testing.T, cfg map[string]string, table string) {
+	t.Helper()
+	is := is.New(t)
+
+	// A table left behind by an aborted run.
+	_ = clearData(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType], table)
+	is.NoErr(prepareData(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType], table, true))
+	waitTableReadable(ctx, t, cfg, table)
+	t.Cleanup(func() {
+		_ = clearData(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType], table)
+	})
+}
+
+// Invariant 3: at-least-once. The snapshot is a cursor of separate reads, not
+// a consistent read, so a row changed after the cursor passed it is in neither
+// the snapshot nor a change stream that starts when the snapshot ends. CDC must
+// start from the GTID captured before the first read, so these changes arrive.
+//
+// guard: gtid-captured-before-snapshot tests=^TestSource_Snapshot_ChangesDuringSnapshotArrive$
+func TestSource_Snapshot_ChangesDuringSnapshotArrive(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	table := "conduit_gtid_during_snapshot"
+
+	cfg := prepareConfig(t, table)
+	cfg[ConfigBatchSize] = "2"
+	prepareGTIDTable(ctx, t, cfg, table)
+
+	for id := 1; id <= 6; id++ {
+		execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (%d, 'v%d')", table, id, id))
+	}
+
+	// The source config omits tabletType: it defaults to primary (#169), so the
+	// snapshot is allowed and reads from the primary.
+	srcCfg := make(map[string]string, len(cfg))
+	for k, v := range cfg {
+		srcCfg[k] = v
+	}
+	delete(srcCfg, ConfigTabletType)
+
+	s := new(Source)
+	is.NoErr(configureSource(ctx, s, srcCfg))
+	is.Equal(s.config.TabletType, "primary")
+	is.NoErr(s.Open(ctx, nil))
+	t.Cleanup(func() { _ = s.Teardown(ctx) })
+
+	// Writes made after Open and before the first snapshot read: the captured
+	// GTID must already be behind them (the capture happens in Open, before the
+	// first batch is loaded). A delete of a row the snapshot has not read yet
+	// is visible only to a change stream that starts at the captured GTID.
+	execSQL(ctx, t, cfg, fmt.Sprintf("update %s set text_column = 'early' where int_column = 4", table))
+	execSQL(ctx, t, cfg, fmt.Sprintf("delete from %s where int_column = 6", table))
+
+	// The first batch (rows 1 and 2) is loaded; the cursor is past them.
+	first, err := s.Read(ctx)
+	is.NoErr(err)
+	is.Equal(first.Operation, opencdc.OperationSnapshot)
+
+	// Changes made while the snapshot runs: to a row the cursor passed, to the
+	// next one in the loaded batch, and to a row it has not reached.
+	execSQL(ctx, t, cfg, fmt.Sprintf("update %s set text_column = 'changed' where int_column = 1", table))
+	execSQL(ctx, t, cfg, fmt.Sprintf("delete from %s where int_column = 2", table))
+	execSQL(ctx, t, cfg, fmt.Sprintf("delete from %s where int_column = 3", table))
+
+	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	_, missing := collect(readCtx, t, s,
+		seen{op: opencdc.OperationUpdate, id: 1, text: "changed"},
+		seen{op: opencdc.OperationDelete, id: 2},
+		seen{op: opencdc.OperationDelete, id: 3},
+		seen{op: opencdc.OperationUpdate, id: 4, text: "early"},
+		seen{op: opencdc.OperationDelete, id: 6},
+	)
+	is.Equal(missing, []seen(nil)) // every change made during the snapshot arrives
+}
+
+// Invariant 2: positions are crash-safe. Writes made after the snapshot's last
+// record but before the first CDC record is acked, and a restart in that window,
+// must not lose them: the position the engine holds is the last snapshot
+// position, and it carries the start GTID.
+//
+// guard: gtid-in-snapshot-position tests=^TestSource_RestartAfterSwitchBeforeFirstCDCAck$
+func TestSource_RestartAfterSwitchBeforeFirstCDCAck(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	table := "conduit_gtid_restart_after_switch"
+
+	cfg := prepareConfig(t, table)
+	prepareGTIDTable(ctx, t, cfg, table)
+
+	for id := 1; id <= 3; id++ {
+		execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (%d, 'v%d')", table, id, id))
+	}
+
+	s1 := new(Source)
+	is.NoErr(configureSource(ctx, s1, cfg))
+	is.NoErr(s1.Open(ctx, nil))
+
+	var last opencdc.Record
+	for range 3 {
+		rec, err := s1.Read(ctx)
+		is.NoErr(err)
+		is.Equal(rec.Operation, opencdc.OperationSnapshot)
+		last = rec
+	}
+
+	// A write after the last snapshot record, before the switch to CDC.
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (50, 'before-switch')", table))
+
+	// This read switches to CDC; nothing from CDC is acked yet.
+	_, err := s1.Read(ctx)
+	if err != nil && !errors.Is(err, sdk.ErrBackoffRetry) {
+		t.Fatalf("read that switches to CDC: %v", err)
+	}
+	// err == nil: a change already streamed in; it is not acked either.
+	is.NoErr(s1.Teardown(ctx))
+
+	// And one after the switch, while the source is down.
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (51, 'while-down')", table))
+
+	// Restart from the last acked position: the last snapshot record's.
+	s2 := new(Source)
+	is.NoErr(configureSource(ctx, s2, cfg))
+	is.NoErr(s2.Open(ctx, last.Position))
+	t.Cleanup(func() { _ = s2.Teardown(ctx) })
+
+	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	_, missing := collect(readCtx, t, s2,
+		seen{op: opencdc.OperationCreate, id: 50, text: "before-switch"},
+		seen{op: opencdc.OperationCreate, id: 51, text: "while-down"},
+	)
+	is.Equal(missing, []seen(nil))
+}
+
+// Position upgrade. A snapshot position written by v0.1.x has no start GTID:
+// it was made after CDC would have started from "now". Resuming it would lose
+// the writes made during that snapshot, so the source refuses it with a coded
+// error (invariants 2 and 3) instead of starting CDC from "now". A v0.1.x CDC
+// position carries real GTIDs and is read as before.
+//
+// guard: position-missing-gtid-fails-closed tests=^TestSource_Open_LegacySnapshotPositionFailsClosed$
+func TestSource_Open_LegacySnapshotPositionFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+
+	cfg := map[string]string{
+		ConfigAddress:        "localhost:1", // never dialed: the position is refused first
+		ConfigTable:          "t",
+		ConfigKeyspace:       "test",
+		ConfigTabletType:     "primary",
+		ConfigOrderingColumn: "int_column",
+		ConfigKeyColumn:      "int_column",
+		ConfigMaxRetries:     "0",
+	}
+
+	tests := []struct {
+		name     string
+		position string
+		wantCode string
+	}{
+		{
+			name:     "v0.1.x snapshot position",
+			position: `{"mode":"snapshot","keyspace":"test","last_processed_element_value":3}`,
+			wantCode: iterator.CodePositionMissingGTID,
+		},
+		{
+			name:     "v0.1.x snapshot position, empty gtids",
+			position: `{"mode":"snapshot","keyspace":"test","last_processed_element_value":3,"shard_gtids":[]}`,
+			wantCode: iterator.CodePositionMissingGTID,
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			is := is.New(t)
+
+			s := new(Source)
+			is.NoErr(configureSource(ctx, s, cfg))
+
+			err := s.Open(ctx, opencdc.Position(tc.position))
+			is.True(err != nil)
+			is.Equal(iterator.CodeOf(err), tc.wantCode)
+			// The message names the fix.
+			is.True(strings.Contains(err.Error(), "restart the snapshot"))
+		})
+	}
+}

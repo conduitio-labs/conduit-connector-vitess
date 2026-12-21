@@ -17,12 +17,13 @@ package config
 import (
 	"errors"
 	"fmt"
-	"regexp"
+	"net"
 	"strconv"
 	"strings"
 	"time"
 
 	"vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 )
 
 const (
@@ -80,16 +81,11 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("%q value is required if %q is provided", KeyUsername, KeyPassword)
 	}
 
-	if c.TabletType == "" {
-		c.TabletType = defaultTabletType
-	} else {
-		_, ok := topodata.TabletType_value[strings.ToUpper(c.TabletType)]
-		if !ok {
-			return ErrUnknownTabletType
-		}
-
-		c.TabletType = strings.ToLower(c.TabletType)
+	tabletType, ok := NormalizeTabletType(c.TabletType)
+	if !ok {
+		return ErrUnknownTabletType
 	}
+	c.TabletType = tabletType
 
 	if c.RetryTimeout < 0 {
 		return fmt.Errorf("RetryTimeout config value should be positive, got %s", c.RetryTimeout)
@@ -98,21 +94,35 @@ func (c *Config) Validate() error {
 	return nil
 }
 
-func validateAddress(addr string) bool {
-	re := regexp.MustCompile(`^([a-zA-Z0-9.-]+):(\d+)$`)
-	matches := re.FindStringSubmatch(addr)
+// ValidAddress reports whether addr is in the form hostname:port.
+func ValidAddress(addr string) bool { return validateAddress(addr) }
 
-	if len(matches) != 3 {
+// NormalizeTabletType returns the canonical lower-case name of the tablet type
+// (primary when tabletType is empty), and false if it is not a known type.
+// Aliases go through the Vitess enum: "master" is "primary".
+func NormalizeTabletType(tabletType string) (string, bool) {
+	if tabletType == "" {
+		return defaultTabletType, true
+	}
+
+	parsed, err := topoproto.ParseTabletType(tabletType)
+	if err != nil || parsed == topodata.TabletType_UNKNOWN {
+		return "", false
+	}
+
+	return strings.ToLower(topodata.TabletType_name[int32(parsed)]), true
+}
+
+// validateAddress accepts host:port where host is any non-empty host name,
+// IPv4 address or bracketed IPv6 literal (what net.Dial accepts) and port is
+// 1 to 65535.
+func validateAddress(addr string) bool {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil || host == "" {
 		return false
 	}
 
-	port := matches[2]
-	if len(port) > 0 {
-		_, err := strconv.Atoi(port)
-		if err != nil {
-			return false
-		}
-	}
+	n, err := strconv.Atoi(port)
 
-	return true
+	return err == nil && n >= 1 && n <= 65535
 }

@@ -32,9 +32,21 @@ const (
 	ModeCDC = "cdc"
 )
 
+// PositionVersion is the version of the serialized position written by this
+// release. Version 0 (the field is absent) is a v0.1.x position.
+//
+// Version 2 adds the start GTIDs to snapshot positions: ShardGtids is the
+// per-shard GTID set captured before the snapshot began, and CDC starts from
+// it. A v0.1.x snapshot position has none, and is refused with
+// [CodePositionMissingGTID]; v0.1.x CDC positions carry real GTIDs and are
+// read unchanged.
+const PositionVersion = 2
+
 // Position is a combined iterator's position.
 type Position struct {
-	Mode Mode `json:"mode"`
+	// Version is the position format version, see [PositionVersion].
+	Version int  `json:"version,omitempty"`
+	Mode    Mode `json:"mode"`
 	// Keyspace holds a name of a VTGate keyspace that the connector interact with.
 	// Mode: snapshot, cdc.
 	Keyspace string `json:"keyspace"`
@@ -44,18 +56,45 @@ type Position struct {
 	// Mode: snapshot, cdc.
 	LastProcessedElementValue any `json:"last_processed_element_value,omitempty"`
 	// ShardGtids holds a list of shards which the connector will read events from.
-	// Mode: cdc.
+	// Mode cdc: the GTID reached so far. Mode snapshot (version 2): the GTID set
+	// captured before the snapshot began, where CDC starts once it is done.
 	ShardGtids []*binlogdata.ShardGtid `json:"shard_gtids,omitempty"`
 }
 
 // MarshalSDKPosition marshals the underlying position into a opencdc.Position as JSON bytes.
 func (p *Position) MarshalSDKPosition() (opencdc.Position, error) {
+	p.Version = PositionVersion
+
 	positionBytes, err := json.Marshal(p)
 	if err != nil {
 		return nil, fmt.Errorf("marshal position: %w", err)
 	}
 
 	return opencdc.Position(positionBytes), nil
+}
+
+// checkStartGTID returns [CodePositionMissingGTID] for a position that cannot
+// tell where CDC must start: it is the position of a snapshot (or of anything
+// else) without a GTID. Invariants 2 and 3: the connector never starts CDC from
+// "now" in its place.
+func (p *Position) checkStartGTID() error {
+	if len(p.ShardGtids) > 0 {
+		return nil
+	}
+
+	origin := fmt.Sprintf("it has position version %d and no shard_gtids", p.Version)
+	if p.Version < PositionVersion {
+		origin = "it was written by connector v0.1.x, which did not save the start GTID"
+	}
+
+	return &CodedError{
+		Code: CodePositionMissingGTID,
+		Message: fmt.Sprintf("the saved %s position has no start GTID (%s); "+
+			"resuming would start change capture from now and lose the writes made while the snapshot ran", p.Mode, origin),
+		Fix: "restart the snapshot: stop the pipeline and reset the source's position (delete and recreate the source connector), " +
+			"then start it. The destination upserts by key, so re-reading the table is safe; rows deleted upstream " +
+			"during the earlier snapshot are not removed from the destination",
+	}
 }
 
 // ParsePosition converts an opencdc.Position into a Position.

@@ -27,6 +27,7 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/doug-martin/goqu/v9"
 	"vitess.io/vitess/go/sqltypes"
+	"vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 
@@ -49,6 +50,10 @@ type snapshot struct {
 	batchSize      int
 	keyspace       string
 	position       *Position
+	// startGtids is the GTID set captured before the first snapshot read. Every
+	// position the snapshot emits carries it, so a restart before or after the
+	// switch to CDC still starts CDC from it.
+	startGtids []*binlogdata.ShardGtid
 }
 
 // snapshotParams is an incoming params for the newSnapshot function.
@@ -62,6 +67,8 @@ type snapshotParams struct {
 	Columns        []string
 	BatchSize      int
 	Position       *Position
+	// StartGtids is the GTID set captured before the snapshot began.
+	StartGtids []*binlogdata.ShardGtid
 }
 
 // newSnapshot creates a new instance of the snapshot iterator.
@@ -74,6 +81,7 @@ func newSnapshot(params snapshotParams) (*snapshot, error) {
 		columns:        params.Columns,
 		batchSize:      params.BatchSize,
 		keyspace:       params.Keyspace,
+		startGtids:     params.StartGtids,
 	}
 
 	target := strings.Join([]string{params.Keyspace, params.TabletType}, "@")
@@ -207,6 +215,9 @@ func (s *snapshot) processStreamResults(ctx context.Context, resultStream sqltyp
 				Mode:                      ModeSnapshot,
 				Keyspace:                  s.keyspace,
 				LastProcessedElementValue: transformedRow[s.orderingColumn],
+				// Invariant 2: the start GTID travels in every snapshot position.
+				// guard: snapshot-position-carries-gtid tests=^TestSnapshot_PositionCarriesStartGTID$
+				ShardGtids: s.startGtids,
 			}
 
 			sdkPosition, err := s.position.MarshalSDKPosition()
