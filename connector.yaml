@@ -97,9 +97,11 @@ specification:
         default: "false"
         validations: []
       - name: tabletType
-        description: TabletType is a tabletType.
+        description: |-
+          TabletType is the VTGate tablet type to use, case-insensitive ("master"
+          is read as "primary"). The source's snapshot needs primary.
         type: string
-        default: ""
+        default: primary
         validations: []
       - name: username
         description: Username is a username of a VTGate user.
@@ -221,9 +223,11 @@ specification:
         default: 1s
         validations: []
       - name: tabletType
-        description: TabletType is a tabletType.
+        description: |-
+          TabletType is the VTGate tablet type to use, case-insensitive ("master"
+          is read as "primary"). The source's snapshot needs primary.
         type: string
-        default: ""
+        default: primary
         validations: []
       - name: username
         description: Username is a username of a VTGate user.

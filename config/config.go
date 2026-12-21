@@ -56,8 +56,9 @@ type Config struct {
 	Username string `json:"username"`
 	// Password is a password of a VTGate user.
 	Password string `json:"password"`
-	// TabletType is a tabletType.
-	TabletType string `json:"tabletType"`
+	// TabletType is the VTGate tablet type to use, case-insensitive ("master"
+	// is read as "primary"). The source's snapshot needs primary.
+	TabletType string `json:"tabletType" default:"primary"`
 	// MaxRetries is the number of reconnect retries the connector will make before giving up if a connection goes down.
 	MaxRetries int `json:"maxRetries" default:"3"`
 	// RetryTimeout is the time period that will be waited between retries.
