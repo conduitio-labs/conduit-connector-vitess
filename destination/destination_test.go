@@ -140,7 +140,7 @@ func TestDestination_Configure(t *testing.T) {
 			t.Parallel()
 
 			d := &Destination{}
-			if err := d.Configure(context.Background(), tt.args.cfg); (err != nil) != tt.wantErr {
+			if err := configureDestination(context.Background(), d, tt.args.cfg); (err != nil) != tt.wantErr {
 				t.Errorf("Destination.Configure() error = %v, wantErr %v", err, tt.wantErr)
 			}
 		})

@@ -12,25 +12,28 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-package vitess
+package source
 
 import (
+	"context"
+	"fmt"
+	"os"
+
 	sdk "github.com/conduitio/conduit-connector-sdk"
 )
 
-// version is set during the build process (i.e. the Makefile).
-// It follows Go's convention for module version, where the version
-// starts with the letter v, followed by a semantic version.
-var version = "(devel)"
-
-// Specification returns the Plugin's Specification.
-func Specification() sdk.Specification {
-	return sdk.Specification{
-		Name:    "vitess",
-		Summary: "The Vitess source and destination plugin for Conduit, written in Go.",
-		Description: "The Vitess connector is one of Conduit plugins. " +
-			"It provides both, a source and a destination Vitess connector.",
-		Version: version,
-		Author:  "Meroxa, Inc.",
+// configureSource parses cfg into the source's config the way the SDK does at
+// runtime, against the parameters in the generated connector.yaml, so tests
+// see the real defaults and validations.
+func configureSource(ctx context.Context, c sdk.Source, cfg map[string]string) error {
+	raw, err := os.ReadFile("../connector.yaml")
+	if err != nil {
+		return fmt.Errorf("read connector.yaml: %w", err)
 	}
+	spec, err := sdk.ParseYAMLSpecification(ctx, string(raw), "")
+	if err != nil {
+		return fmt.Errorf("parse connector.yaml: %w", err)
+	}
+
+	return sdk.Util.ParseConfig(ctx, cfg, c.Config(), spec.SourceParams)
 }

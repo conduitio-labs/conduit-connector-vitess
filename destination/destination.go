@@ -22,7 +22,6 @@ import (
 
 	"github.com/conduitio-labs/conduit-connector-vitess/destination/writer"
 	"github.com/conduitio-labs/conduit-connector-vitess/retrydialer"
-	commonsConfig "github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 
@@ -49,27 +48,12 @@ type Destination struct {
 
 // NewDestination creates new instance of the Destination.
 func NewDestination() sdk.Destination {
-	return sdk.DestinationWithMiddleware(&Destination{}, sdk.DefaultDestinationMiddleware()...)
+	return sdk.DestinationWithMiddleware(&Destination{})
 }
 
-// Parameters is a map of named Parameters that describe how to configure the Destination.
-func (d *Destination) Parameters() commonsConfig.Parameters {
-	return d.config.Parameters()
-}
-
-// Configure parses and initializes the config.
-func (d *Destination) Configure(ctx context.Context, cfg commonsConfig.Config) error {
-	err := sdk.Util.ParseConfig(ctx, cfg, &d.config, NewDestination().Parameters())
-	if err != nil {
-		return err
-	}
-
-	err = d.config.validate()
-	if err != nil {
-		return fmt.Errorf("error validating configuration: %w", err)
-	}
-
-	return nil
+// Config returns the Destination configuration, which the SDK parses and validates.
+func (d *Destination) Config() sdk.DestinationConfig {
+	return &d.config
 }
 
 // Open makes sure everything is prepared to receive records.

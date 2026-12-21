@@ -57,8 +57,15 @@ var (
 
 // Combined is a combined iterator that contains both snapshot and cdc iterators.
 type Combined struct {
+	// mu guards snapshot, cdc and stopped: Stop and the read path (HasNext,
+	// Next, switchToCDCIterator) run on different goroutines.
+	mu       sync.Mutex
 	snapshot *snapshot
 	cdc      *cdc
+	stopped  bool
+
+	// newCDC opens the CDC iterator; a field so a test can stand in for vtgate.
+	newCDC func(context.Context, cdcParams) (*cdc, error)
 
 	conn           *vtgateconn.VTGateConn
 	address        string
@@ -104,6 +111,7 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 			keyColumn:      params.KeyColumn,
 			orderingColumn: params.OrderingColumn,
 			columns:        params.Columns,
+			newCDC:         newCDC,
 		}
 	)
 
@@ -135,7 +143,7 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 		}
 
 	case !params.Snapshot || (position != nil && position.Mode == ModeCDC):
-		combined.cdc, err = newCDC(ctx, cdcParams{
+		combined.cdc, err = combined.newCDC(ctx, cdcParams{
 			Conn:           combined.conn,
 			Address:        params.Address,
 			Keyspace:       params.Keyspace,
@@ -157,28 +165,41 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 	return combined, nil
 }
 
+// iterators returns the current iterators. Exactly one of them is set while
+// the combined iterator is running, and none once it is stopped before it had
+// any.
+func (c *Combined) iterators() (*snapshot, *cdc) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return c.snapshot, c.cdc
+}
+
 // HasNext returns a bool indicating whether the iterator has the next record to return or not.
 // If the underlying snapshot iterator returns false, the combined iterator will try to switch to the cdc iterator.
 func (c *Combined) HasNext(ctx context.Context) (bool, error) {
+	snap, cdcIter := c.iterators()
+
 	switch {
-	case c.snapshot != nil:
-		hasNext, err := c.snapshot.hasNext(ctx)
+	case snap != nil:
+		hasNext, err := snap.hasNext(ctx)
 		if err != nil {
 			return false, fmt.Errorf("snapshot has next: %w", err)
 		}
 
 		if !hasNext {
-			if err := c.switchToCDCIterator(ctx); err != nil {
+			cdcIter, err = c.switchToCDCIterator(ctx)
+			if err != nil {
 				return false, fmt.Errorf("switch to cdc iterator: %w", err)
 			}
 
-			return c.cdc.HasNext(ctx)
+			return cdcIter.HasNext(ctx)
 		}
 
 		return true, nil
 
-	case c.cdc != nil:
-		return c.cdc.HasNext(ctx)
+	case cdcIter != nil:
+		return cdcIter.HasNext(ctx)
 
 	default:
 		// this shouldn't happen
@@ -188,12 +209,14 @@ func (c *Combined) HasNext(ctx context.Context) (bool, error) {
 
 // Next returns the next record.
 func (c *Combined) Next(ctx context.Context) (opencdc.Record, error) {
-	switch {
-	case c.snapshot != nil:
-		return c.snapshot.next(ctx)
+	snap, cdcIter := c.iterators()
 
-	case c.cdc != nil:
-		return c.cdc.Next(ctx)
+	switch {
+	case snap != nil:
+		return snap.next(ctx)
+
+	case cdcIter != nil:
+		return cdcIter.Next(ctx)
 
 	default:
 		return opencdc.Record{}, ErrNoInitializedIterator
@@ -201,7 +224,18 @@ func (c *Combined) Next(ctx context.Context) (opencdc.Record, error) {
 }
 
 // Stop stops the underlying iterators and closes a database connection.
+//
+// Stop can run while a Read is in flight (the SDK does not wait for it, see
+// ConduitIO/conduit-connector-sdk#449), so it must not race with
+// switchToCDCIterator.
 func (c *Combined) Stop(ctx context.Context) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Invariant 7: shutdown never leaks what a concurrent switch is opening.
+	// guard: combined-stop-vs-switch tests=^TestCombined_Stop(RacesSwitch|DuringSwitchClosesNewCDC)$
+	c.stopped = true
+
 	if c.snapshot != nil {
 		return c.snapshot.stop(ctx)
 	}
@@ -218,10 +252,21 @@ func (c *Combined) Stop(ctx context.Context) error {
 }
 
 // switchToCDCIterator initializes the cdc iterator, and set the snapshot to nil.
-func (c *Combined) switchToCDCIterator(ctx context.Context) error {
-	var err error
+// It returns the cdc iterator.
+//
+// The iterator is opened without holding the lock, because opening dials and
+// retries. If Stop ran meanwhile, the new iterator is closed here and the
+// switch returns ErrStopped: Stop could not have seen it.
+func (c *Combined) switchToCDCIterator(ctx context.Context) (*cdc, error) {
+	c.mu.Lock()
+	stopped := c.stopped
+	c.mu.Unlock()
 
-	c.cdc, err = newCDC(ctx, cdcParams{
+	if stopped {
+		return nil, ErrStopped
+	}
+
+	newIter, err := c.newCDC(ctx, cdcParams{
 		Conn:           c.conn,
 		Address:        c.address,
 		Keyspace:       c.keyspace,
@@ -232,16 +277,30 @@ func (c *Combined) switchToCDCIterator(ctx context.Context) error {
 		Columns:        c.columns,
 	})
 	if err != nil {
-		return fmt.Errorf("init cdc iterator: %w", err)
+		return nil, fmt.Errorf("init cdc iterator: %w", err)
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	// Invariant 7: a CDC vstream opened after Stop began is closed, not kept.
+	// guard: combined-stop-vs-switch tests=^TestCombined_Stop(RacesSwitch|DuringSwitchClosesNewCDC)$
+	if c.stopped {
+		if err := newIter.Stop(ctx); err != nil {
+			return nil, fmt.Errorf("stop cdc iterator opened during stop: %w", err)
+		}
+
+		return nil, ErrStopped
 	}
 
 	if err := c.snapshot.stop(ctx); err != nil {
-		return fmt.Errorf("stop snapshot iterator: %w", err)
+		return nil, fmt.Errorf("stop snapshot iterator: %w", err)
 	}
 
+	c.cdc = newIter
 	c.snapshot = nil
 
-	return nil
+	return newIter, nil
 }
 
 // getKeyColumn first looks at the c.keyColumn and returns it if it's not empty,

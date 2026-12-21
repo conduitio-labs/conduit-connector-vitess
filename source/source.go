@@ -18,7 +18,6 @@ import (
 	"context"
 	"fmt"
 
-	commonsConfig "github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 
@@ -44,27 +43,12 @@ type Source struct {
 
 // NewSource creates new instance of the Source.
 func NewSource() sdk.Source {
-	return sdk.SourceWithMiddleware(&Source{}, sdk.DefaultSourceMiddleware()...)
+	return sdk.SourceWithMiddleware(&Source{})
 }
 
-// Parameters is a map of named Parameters that describe how to configure the Source.
-func (s *Source) Parameters() commonsConfig.Parameters {
-	return s.config.Parameters()
-}
-
-// Configure parses and initializes the config.
-func (s *Source) Configure(ctx context.Context, cfgRaw commonsConfig.Config) (err error) {
-	err = sdk.Util.ParseConfig(ctx, cfgRaw, &s.config, NewSource().Parameters())
-	if err != nil {
-		return err
-	}
-
-	err = s.config.validate()
-	if err != nil {
-		return fmt.Errorf("error validating configuration: %w", err)
-	}
-
-	return nil
+// Config returns the Source configuration, which the SDK parses and validates.
+func (s *Source) Config() sdk.SourceConfig {
+	return &s.config
 }
 
 // Open makes sure everything is prepared to read records.

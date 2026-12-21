@@ -15,15 +15,17 @@
 package source
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/config"
+	sdk "github.com/conduitio/conduit-connector-sdk"
 )
-
-//go:generate paramgen -output=paramgen.go Config
 
 // Config holds source specific configurable values.
 type Config struct {
+	sdk.DefaultSourceMiddleware
+
 	config.Config
 
 	// OrderingColumn is a name of a column that the connector will use for ordering rows.
@@ -40,6 +42,20 @@ type Config struct {
 	// Snapshot determines whether or not the connector will take a snapshot
 	// of the entire collection before starting CDC mode.
 	Snapshot bool `json:"snapshot" default:"true"`
+}
+
+// Validate executes manual validations beyond what is defined in struct tags.
+// The SDK calls it after the configuration is parsed.
+func (c *Config) Validate(ctx context.Context) error {
+	if err := c.DefaultSourceMiddleware.Validate(ctx); err != nil {
+		return err //nolint:wrapcheck // the SDK error carries its own context
+	}
+
+	if err := c.validate(); err != nil {
+		return fmt.Errorf("error validating configuration: %w", err)
+	}
+
+	return nil
 }
 
 func (c *Config) validate() error {
