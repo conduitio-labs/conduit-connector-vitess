@@ -38,7 +38,10 @@ type Source struct {
 	sdk.UnimplementedSource
 
 	iterator Iterator
-	config   Config
+	// wrapIterator, when set, wraps the iterator Open creates; tests use it to
+	// observe the iterator without racing the SDK's read-ahead.
+	wrapIterator func(Iterator) Iterator
+	config       Config
 }
 
 // NewSource creates new instance of the Source.
@@ -80,6 +83,10 @@ func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) (err er
 	})
 	if err != nil {
 		return fmt.Errorf("init combined iterator: %w", err)
+	}
+
+	if s.wrapIterator != nil {
+		s.iterator = s.wrapIterator(s.iterator)
 	}
 
 	return nil

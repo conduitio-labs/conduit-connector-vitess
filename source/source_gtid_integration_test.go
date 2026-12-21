@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -589,12 +591,42 @@ func rowsOnShard(ctx context.Context, t *testing.T, cfg map[string]string, shard
 	return n
 }
 
+// phaseSpy wraps the source's iterator and counts the snapshot records it hands
+// out, and how many it had handed out when Stop ran. While the snapshot is
+// still running, that number is below the table's size.
+type phaseSpy struct {
+	Iterator
+
+	snapshots  atomic.Int64
+	atStop     atomic.Int64
+	stopCalled atomic.Bool
+}
+
+func (p *phaseSpy) Next(ctx context.Context) (opencdc.Record, error) {
+	rec, err := p.Iterator.Next(ctx)
+	if err == nil && rec.Operation == opencdc.OperationSnapshot {
+		p.snapshots.Add(1)
+	}
+
+	return rec, err
+}
+
+func (p *phaseSpy) Stop(ctx context.Context) error {
+	p.atStop.Store(p.snapshots.Load())
+	p.stopCalled.Store(true)
+
+	return p.Iterator.Stop(ctx)
+}
+
 // Invariant 7: Teardown ends the source promptly and leaks nothing, in both
 // phases. Since SDK v0.18.4 the context given to Open is cancelled at Teardown,
 // and a Read that does not return gets sdk.source.reader_not_stopped after 30s
 // and the connector's Teardown is skipped. The source runs behind the SDK's real
 // middleware (batch read-ahead included), reads while Teardown happens, and the
-// goroutines it started must be gone afterwards.
+// goroutines it started must be gone afterwards. The snapshot subtest has a
+// table far larger than it can read before Teardown (batch size 1) and tears
+// down right after the first record, and checks through a spy that the snapshot
+// was still running when Stop ran.
 //
 // guard: cdc-listener-ends-on-context-cancel tests=^TestSource_Teardown_EndsPromptlyAndLeaksNothing$
 func TestSource_Teardown_EndsPromptlyAndLeaksNothing(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
@@ -604,40 +636,78 @@ func TestSource_Teardown_EndsPromptlyAndLeaksNothing(t *testing.T) { //nolint:pa
 			ctx := context.Background()
 			table := "conduit_teardown_" + phase
 
+			rows := 20
+			if phase == "snapshot" {
+				rows = 3000
+			}
+
 			cfg := prepareConfig(t, table)
 			cfg[ConfigBatchSize] = "2"
+			if phase == "snapshot" {
+				cfg[ConfigBatchSize] = "1"
+			}
 			cfg[ConfigSnapshot] = fmt.Sprint(phase == "snapshot")
 			prepareGTIDTable(ctx, t, cfg, table)
-			for id := 1; id <= 20; id++ {
-				execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (%d, 'v')", table, id))
+
+			var values []string
+			for id := 1; id <= rows; id++ {
+				values = append(values, fmt.Sprintf("(%d, 'v')", id))
 			}
+			execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values %s",
+				table, strings.Join(values, ",")))
 
 			defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
-			src := NewSource()
+			spy := &phaseSpy{}
+			inner := &Source{wrapIterator: func(it Iterator) Iterator {
+				spy.Iterator = it
+
+				return spy
+			}}
+			src := sdk.SourceWithMiddleware(inner)
 			is.NoErr(configureSource(ctx, src, cfg))
 			is.NoErr(src.Open(ctx, nil))
 
 			// Reads in flight, as the engine does.
 			readCtx, cancelRead := context.WithCancel(ctx)
+			first := make(chan struct{})
+			var firstOnce sync.Once
 			readDone := make(chan struct{})
 			go func() {
 				defer close(readDone)
 				for readCtx.Err() == nil {
-					if _, err := src.ReadN(readCtx, 5); err != nil && !errors.Is(err, sdk.ErrBackoffRetry) {
+					recs, err := src.ReadN(readCtx, 1)
+					if len(recs) > 0 {
+						firstOnce.Do(func() { close(first) })
+					}
+					if err != nil && !errors.Is(err, sdk.ErrBackoffRetry) {
 						return
 					}
 				}
 			}()
 
 			if phase == "cdc" {
-				execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (500, 'live')", table))
+				execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (5000, 'live')", table))
+				time.Sleep(time.Second)
+			} else {
+				select { // tear down right after the first record
+				case <-first:
+				case <-time.After(60 * time.Second):
+					t.Fatal("no snapshot record arrived")
+				}
 			}
-			time.Sleep(time.Second)
 
 			start := time.Now()
 			is.NoErr(src.Teardown(ctx)) // not sdk.source.reader_not_stopped
 			is.True(time.Since(start) < 10*time.Second)
+
+			is.True(spy.stopCalled.Load())
+			if phase == "snapshot" {
+				// Still in the snapshot when Stop ran: some records, not all.
+				is.True(spy.atStop.Load() >= 1)
+				is.True(spy.atStop.Load() < int64(rows))
+				t.Logf("snapshot records handed out when Stop ran: %d of %d", spy.atStop.Load(), rows)
+			}
 
 			cancelRead()
 			<-readDone

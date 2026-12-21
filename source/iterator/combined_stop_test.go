@@ -93,3 +93,38 @@ func TestCombined_StopRacesSwitch(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+// A switch that fails because Stop closed the connection under it reports
+// ErrStopped, not an "init cdc iterator" error.
+func TestCombined_SwitchFailureAfterStopIsErrStopped(t *testing.T) {
+	t.Parallel()
+
+	is := is.New(t)
+	ctx := context.Background()
+
+	started, release := make(chan struct{}), make(chan struct{})
+	c := newTestCombined(func(context.Context, cdcParams) (*cdc, error) {
+		close(started)
+		<-release
+
+		return nil, errors.New("rpc error: client connection is closing")
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := c.switchToCDCIterator(ctx)
+		done <- err
+	}()
+
+	<-started
+	is.NoErr(c.Stop(ctx))
+	close(release)
+	is.True(errors.Is(<-done, ErrStopped))
+
+	// Without a Stop the same failure is a real error.
+	c2 := newTestCombined(func(context.Context, cdcParams) (*cdc, error) {
+		return nil, errors.New("dial failed")
+	})
+	_, err := c2.switchToCDCIterator(ctx)
+	is.True(err != nil && !errors.Is(err, ErrStopped))
+}

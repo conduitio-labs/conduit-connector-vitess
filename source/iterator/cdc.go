@@ -196,6 +196,7 @@ func (c *cdc) Next(ctx context.Context) (opencdc.Record, error) {
 func (c *cdc) Stop(ctx context.Context) error {
 	sdk.Logger(ctx).Debug().Msgf("stop cdc iterator")
 
+	// guard: cdc-stop-cancels-stream tests=^TestCDC_StopEndsTheListenerAndIsRepeatable$
 	if c.cancel != nil {
 		c.cancel() // closes the stream, so the listener's Recv returns
 	}
@@ -294,10 +295,12 @@ func (c *cdc) listen(ctx context.Context) {
 		default:
 			events, err := c.reader.Recv()
 			if err != nil {
-				// The stream was opened with the Open context, which the SDK
-				// cancels at Teardown: the failure is the shutdown, not an
-				// error to report.
+				// The stream context ended: at Teardown that is the shutdown
+				// and nobody reads this. Anywhere else (a caller whose context
+				// ended) a later HasNext must report it, not stall for ever.
 				if c.isDone() {
+					c.reportStopped()
+
 					return
 				}
 
@@ -316,6 +319,8 @@ func (c *cdc) listen(ctx context.Context) {
 					err := c.processTransaction(c.pendingRows, event.Vgtid.ShardGtids)
 					c.pendingRows = c.pendingRows[:0]
 					if errors.Is(err, ErrStopped) {
+						c.reportStopped()
+
 						return
 					}
 
@@ -588,5 +593,14 @@ func (c *cdc) isDone() bool {
 		return true
 	default:
 		return false
+	}
+}
+
+// reportStopped hands ErrStopped to the reader without blocking: the stream
+// ended because its context did, and a HasNext after that must say so.
+func (c *cdc) reportStopped() {
+	select {
+	case c.errCh <- ErrStopped:
+	default:
 	}
 }

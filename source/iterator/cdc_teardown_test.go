@@ -16,6 +16,8 @@ package iterator
 
 import (
 	"context"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -31,10 +33,14 @@ import (
 type ctxReader struct {
 	ctx   context.Context //nolint:containedctx // models a stream's lifetime
 	block bool
+	// inRecv is closed once Recv is blocked waiting for the context.
+	inRecv *sync.Once
+	ready  chan struct{}
 }
 
 func (r ctxReader) Recv() ([]*binlogdata.VEvent, error) {
 	if r.block {
+		r.inRecv.Do(func() { close(r.ready) })
 		<-r.ctx.Done()
 
 		return nil, r.ctx.Err()
@@ -50,7 +56,7 @@ func newTeardownCDC(ctx context.Context, block bool) *cdc {
 	streamCtx, cancel := context.WithCancel(ctx)
 
 	return &cdc{
-		reader:   ctxReader{ctx: streamCtx, block: block},
+		reader:   ctxReader{ctx: streamCtx, block: block, inRecv: &sync.Once{}, ready: make(chan struct{})},
 		records:  make(chan opencdc.Record, 1), // fills at once, nobody reads
 		errCh:    make(chan error, 1),
 		stopCh:   make(chan struct{}, 1),
@@ -114,6 +120,14 @@ func TestCDC_StopEndsTheListenerAndIsRepeatable(t *testing.T) { //nolint:paralle
 		c.listen(context.Background())
 	}()
 
+	// Stop only after the listener is blocked in Recv: then the stream ends
+	// only if Stop cancels it (stopCh is not looked at until Recv returns).
+	select {
+	case <-c.reader.(ctxReader).ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the listener never reached Recv")
+	}
+
 	is.NoErr(c.Stop(context.Background()))
 	select {
 	case <-ended:
@@ -132,4 +146,32 @@ func TestCDC_StopEndsTheListenerAndIsRepeatable(t *testing.T) { //nolint:paralle
 	case <-time.After(2 * time.Second):
 		t.Fatal("a repeated Stop blocks")
 	}
+}
+
+// A stream whose context ends for a reason other than Teardown is reported:
+// HasNext fails with ErrStopped instead of returning false for ever.
+func TestCDC_StreamContextEndIsReportedToHasNext(t *testing.T) { //nolint:paralleltest // goleak inspects the whole process
+	is := is.New(t)
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	c := newTeardownCDC(context.Background(), true)
+	go c.listen(context.Background())
+
+	select {
+	case <-c.reader.(ctxReader).ready:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the listener never reached Recv")
+	}
+	c.cancel() // the stream's context ends, with no Teardown
+
+	var err error
+	for range 200 {
+		var hasNext bool
+		if hasNext, err = c.HasNext(context.Background()); err != nil {
+			break
+		}
+		is.True(!hasNext)
+		time.Sleep(10 * time.Millisecond)
+	}
+	is.True(errors.Is(err, ErrStopped))
 }
