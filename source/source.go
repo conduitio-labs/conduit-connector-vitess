@@ -79,10 +79,12 @@ func (s *Source) LifecycleOnCreated(context.Context, config.Config) error {
 // An Open without a position that is not the connector's first start is
 // refused with [iterator.CodeStartPositionLost]. Conduit saves a source
 // position only when a record is acked, so a restart before the first ack
-// opens with no position. An earlier run already chose its start point (the
-// GTID set of that Open, or the snapshot taken from it) and it is lost:
-// starting again from the present skips every change since then with
-// snapshot off, and every delete since then with snapshot on (#186).
+// opens with no position. If an earlier run captured a start point (the GTID
+// set of its Open, or the snapshot taken from it), that point is lost, and
+// starting again from the present would skip every change since then with
+// snapshot off, and every delete since then with snapshot on (#186). The
+// source cannot tell that case from a failed first start or a restart before
+// any change, so it refuses all three (see startPositionLostError).
 func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) (err error) {
 	// Invariant 3: a restart before the first ack never starts from the
 	// present. Fail closed; the operator resets deliberately.

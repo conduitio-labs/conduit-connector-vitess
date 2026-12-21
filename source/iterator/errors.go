@@ -60,10 +60,17 @@ const (
 	// column in its row images, so the source cannot tell whether the update
 	// changed the key (and must delete the row under the old key, #187).
 	CodeKeyColumnMissing = "vitess.source.key_column_missing"
-	// CodeStartPositionLost is returned when the source opens without a saved
-	// position although it is not its first start: an earlier run was stopped
-	// before any record was acked, so the point it started from was not saved
-	// and starting again would skip changes (#186).
+	// CodeStartPositionLost is returned when the source opens with no saved
+	// position and this is not the connector's first start (Conduit did not
+	// call LifecycleOnCreated before the Open). The changes made since the
+	// first start cannot be proven delivered, and starting again from the
+	// present could skip them (#186). Two cases are refused although nothing
+	// was lost, because the source cannot tell them apart from a lost start
+	// point: a first start whose Open failed (Conduit marks the connector as
+	// started before Open and keeps the mark), and a restart before any record
+	// was acknowledged (for example a table with no change yet). The crash
+	// window in which Conduit calls LifecycleOnCreated twice is
+	// ConduitIO/conduit#3813.
 	CodeStartPositionLost = "vitess.source.start_position_lost"
 )
 
