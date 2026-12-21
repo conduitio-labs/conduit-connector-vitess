@@ -16,6 +16,7 @@ package iterator
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -55,6 +56,10 @@ type cdc struct {
 	records chan opencdc.Record
 	errCh   chan error
 	stopCh  chan struct{}
+	// done is closed when the context the iterator was opened with is
+	// cancelled; nil (never closes) for an iterator built without one.
+	done   <-chan struct{}
+	cancel context.CancelFunc
 	// failed is the error that stopped the stream, once the reader saw it.
 	// Only the goroutine that reads the iterator (HasNext, Next) touches it.
 	failed error
@@ -82,6 +87,11 @@ type cdcParams struct {
 
 // newCDC creates new instance of the CDC.
 func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
+	// The stream lives on its own context, derived from the one the iterator
+	// is opened with: the SDK cancels that at Teardown, and Stop cancels this
+	// one, so the stream and its listener end either way.
+	streamCtx, cancel := context.WithCancel(ctx)
+
 	cdc := &cdc{
 		records:        make(chan opencdc.Record, defaultRecordsBufferSize),
 		errCh:          make(chan error, 1),
@@ -90,12 +100,16 @@ func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
 		keyColumn:      params.KeyColumn,
 		orderingColumn: params.OrderingColumn,
 		position:       params.Position,
+		done:           streamCtx.Done(),
+		cancel:         cancel,
 	}
 
 	// Invariant 2: change capture starts at an explicit GTID. "current" in a
 	// position resumes from whatever "current" is after a restart (#172, #176),
 	// so there is no fallback to it: a caller without a position is a bug.
 	if cdc.position == nil || len(cdc.position.ShardGtids) == 0 {
+		cancel()
+
 		return nil, &CodedError{
 			Code:    CodePositionMissingGTID,
 			Message: "the change stream needs a start position with a GTID for every shard, and got none",
@@ -103,11 +117,13 @@ func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
 		}
 	}
 
-	if err := cdc.setupVStream(ctx, params); err != nil {
+	if err := cdc.setupVStream(streamCtx, params); err != nil {
+		cancel()
+
 		return nil, fmt.Errorf("setup vstream: %w", err)
 	}
 
-	go cdc.listen(ctx)
+	go cdc.listen(streamCtx)
 
 	return cdc, nil
 }
@@ -180,7 +196,17 @@ func (c *cdc) Next(ctx context.Context) (opencdc.Record, error) {
 func (c *cdc) Stop(ctx context.Context) error {
 	sdk.Logger(ctx).Debug().Msgf("stop cdc iterator")
 
-	c.stopCh <- struct{}{}
+	// guard: cdc-stop-cancels-stream tests=^TestCDC_StopEndsTheListenerAndIsRepeatable$
+	if c.cancel != nil {
+		c.cancel() // closes the stream, so the listener's Recv returns
+	}
+
+	// Non-blocking: the listener may have exited already (its context was
+	// cancelled, or the stream failed), and a second Stop must not hang.
+	select {
+	case c.stopCh <- struct{}{}:
+	default:
+	}
 
 	return nil
 }
@@ -269,6 +295,15 @@ func (c *cdc) listen(ctx context.Context) {
 		default:
 			events, err := c.reader.Recv()
 			if err != nil {
+				// The stream context ended: at Teardown that is the shutdown
+				// and nobody reads this. Anywhere else (a caller whose context
+				// ended) a later HasNext must report it, not stall for ever.
+				if c.isDone() {
+					c.reportStopped()
+
+					return
+				}
+
 				c.errCh <- c.streamError(received, err)
 
 				return
@@ -283,6 +318,12 @@ func (c *cdc) listen(ctx context.Context) {
 					// the previous one belongs to it.
 					err := c.processTransaction(c.pendingRows, event.Vgtid.ShardGtids)
 					c.pendingRows = c.pendingRows[:0]
+					if errors.Is(err, ErrStopped) {
+						c.reportStopped()
+
+						return
+					}
+
 					if err != nil {
 						sdk.Logger(ctx).Error().Str("err", err.Error()).Msg("process row event")
 						c.errCh <- fmt.Errorf("process row event: %w", err)
@@ -442,7 +483,13 @@ func (c *cdc) processRowChange(change *binlogdata.RowChange) error {
 		return fmt.Errorf("transform rows to record: %w", err)
 	}
 
-	c.records <- record
+	// Teardown cancels the Open context. A send into a full channel that
+	// nobody reads any more must not keep this goroutine alive.
+	select {
+	case c.records <- record:
+	case <-c.done:
+		return ErrStopped
+	}
 
 	return nil
 }
@@ -537,4 +584,23 @@ func vstreamTabletType(tabletType string) (topodata.TabletType, error) {
 	}
 
 	return parsed, nil
+}
+
+// isDone reports whether the context the iterator was opened with is cancelled.
+func (c *cdc) isDone() bool {
+	select {
+	case <-c.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// reportStopped hands ErrStopped to the reader without blocking: the stream
+// ended because its context did, and a HasNext after that must say so.
+func (c *cdc) reportStopped() {
+	select {
+	case c.errCh <- ErrStopped:
+	default:
+	}
 }
