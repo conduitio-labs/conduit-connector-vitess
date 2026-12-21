@@ -16,10 +16,12 @@ package source
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/config"
+	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
 )
 
 func TestConfigValidate(t *testing.T) {
@@ -118,5 +120,68 @@ func TestConfig_AllowReplicaLossWindowParses(t *testing.T) {
 	}
 	if !set.config.SnapshotAllowReplicaLossWindow {
 		t.Fatal("snapshot.allowReplicaLossWindow=true was not parsed")
+	}
+}
+
+func TestConfig_TabletTypeDefaultAndValidation(t *testing.T) {
+	t.Parallel()
+
+	base := func(tabletType *string) map[string]string {
+		m := map[string]string{
+			ConfigAddress: "localhost:15999", ConfigTable: "t", ConfigKeyspace: "k", ConfigOrderingColumn: "id",
+		}
+		if tabletType != nil {
+			m[ConfigTabletType] = *tabletType
+		}
+
+		return m
+	}
+	str := func(s string) *string { return &s }
+
+	tests := []struct {
+		name     string
+		cfg      map[string]string
+		wantType string
+		wantCode string
+		wantPath string
+	}{
+		{name: "omitted means primary", cfg: base(nil), wantType: "primary"},
+		{name: "explicit empty string means primary", cfg: base(str("")), wantType: "primary"},
+		{name: "replica is kept", cfg: base(str("replica")), wantType: "replica"},
+		{name: "case is normalised", cfg: base(str("RDONLY")), wantType: "rdonly"},
+		{name: "invalid tablet type", cfg: base(str("bogus")), wantCode: iterator.CodeInvalidTabletType, wantPath: "tabletType"},
+		{
+			name: "invalid address",
+			cfg: map[string]string{
+				ConfigAddress: "not-an-address", ConfigTable: "t", ConfigKeyspace: "k", ConfigOrderingColumn: "id",
+			},
+			wantCode: iterator.CodeInvalidAddress, wantPath: "address",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			s := &Source{}
+			err := configureSource(context.Background(), s, tt.cfg)
+			if tt.wantCode == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if s.config.TabletType != tt.wantType {
+					t.Fatalf("tabletType = %q, want %q", s.config.TabletType, tt.wantType)
+				}
+
+				return
+			}
+
+			var ce *iterator.CodedError
+			if !errors.As(err, &ce) {
+				t.Fatalf("want a coded error, got %v", err)
+			}
+			if ce.Code != tt.wantCode || ce.Path != tt.wantPath {
+				t.Fatalf("got code %q path %q, want %q %q", ce.Code, ce.Path, tt.wantCode, tt.wantPath)
+			}
+		})
 	}
 }

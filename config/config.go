@@ -98,6 +98,22 @@ func (c *Config) Validate() error {
 	return nil
 }
 
+// ValidAddress reports whether addr is in the form hostname:port.
+func ValidAddress(addr string) bool { return validateAddress(addr) }
+
+// NormalizeTabletType returns the lower-cased tablet type, the default
+// (primary) when tabletType is empty, and false if it is not a known type.
+func NormalizeTabletType(tabletType string) (string, bool) {
+	if tabletType == "" {
+		return defaultTabletType, true
+	}
+	if _, ok := topodata.TabletType_value[strings.ToUpper(tabletType)]; !ok {
+		return "", false
+	}
+
+	return strings.ToLower(tabletType), true
+}
+
 func validateAddress(addr string) bool {
 	re := regexp.MustCompile(`^([a-zA-Z0-9.-]+):(\d+)$`)
 	matches := re.FindStringSubmatch(addr)

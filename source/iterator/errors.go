@@ -38,6 +38,10 @@ const (
 	// the snapshot). Continuing would start CDC from "now" and lose the writes
 	// made while the snapshot ran.
 	CodePositionMissingGTID = "vitess.source.position_missing_gtid"
+	// CodeInvalidAddress is returned when address is not hostname:port.
+	CodeInvalidAddress = "vitess.source.invalid_address"
+	// CodeInvalidTabletType is returned when tabletType is not a known tablet type.
+	CodeInvalidTabletType = "vitess.source.invalid_tablet_type"
 	// CodeSnapshotOnNonPrimary is returned when a snapshot is configured with a
 	// tablet type other than an explicit primary and the loss window was not
 	// accepted.

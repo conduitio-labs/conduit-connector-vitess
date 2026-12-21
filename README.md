@@ -61,16 +61,17 @@ continues from a later point.
 **The snapshot requires `tabletType: primary`.** VTGate picks a random healthy tablet for every query, and a replica up
 to 30 seconds behind still counts as healthy. With a replica or rdonly tablet type the start GTID and the snapshot
 batches can come from tablets at different points in the binlog, and changes in between are neither in the snapshot nor
-replayed by change capture. With `snapshot: true` the source therefore refuses to open unless `tabletType` is `primary`
-(an empty `tabletType` is refused too, because VTGate fills it from its own configurable default) and fails with
-`vitess.source.snapshot_on_non_primary`. Set `tabletType: primary`, disable the snapshot, or set
+replayed by change capture. `tabletType` defaults to `primary` (an omitted or empty value is `primary`), so a default
+configuration is safe. With `snapshot: true` and an explicit `replica` or `rdonly` the source refuses to open and fails
+with `vitess.source.snapshot_on_non_primary`. Set `tabletType: primary`, disable the snapshot, or set
 `snapshot.allowReplicaLossWindow: true` to accept the loss window; the source then logs a warning at open.
 
 Pipelines with `snapshot: false` (change capture only) are not affected and may use `primary`, `replica` or `rdonly`.
 A pipeline that resumes from a change-capture position is not affected either.
 
-Upgrading from v0.1.x: a pipeline that takes a snapshot from a replica now fails to open until one of the three options
-above is chosen.
+Upgrading from v0.1.x: the source now validates `address` and `tabletType` (`vitess.source.invalid_address`,
+`vitess.source.invalid_tablet_type`) and applies the `primary` default, which it documented but did not apply. A pipeline
+that snapshots from an explicit `replica` or `rdonly` now fails to open until one of the three options above is chosen.
 
 ### Positions and upgrading from v0.1.x
 
@@ -80,7 +81,7 @@ cannot tell where CDC must start and refuses it with `vitess.source.position_mis
 it: the snapshot reads the table again, which is safe because the destination upserts by key. Rows deleted upstream
 during the earlier snapshot are not removed from the destination. v0.1.x CDC positions are read unchanged.
 
-Error codes: `vitess.source.position_missing_gtid`, `vitess.source.snapshot_on_non_primary`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
+Error codes: `vitess.source.position_missing_gtid`, `vitess.source.snapshot_on_non_primary`, `vitess.source.invalid_address`, `vitess.source.invalid_tablet_type`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
 before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID).
 
 ### Configuration Options
@@ -94,7 +95,7 @@ before the snapshot), `vitess.source.gtid_unavailable` (the change stream could 
 | `keyColumn`      | Column name that records should use for their `Key` fields.                                                                                                                  | false    | primary key of a `table` or value of the `orderingColumn` |
 | `username`       | Username of a VTGate user.<br />Required if your VTGate instance has a static authentication enabled.                                                                        | false    |                                                           |
 | `password`       | Password of a VTGate user.<br />Required if your VTGate instance has a static authentication enabled.                                                                        | false    |                                                           |
-| `tabletType`     | Specifies a VTGate tablet type. Must be `primary` when `snapshot` is on (see above).                                                                                         | false    | empty (VTGate default) with `snapshot: false`; set `primary` |
+| `tabletType`     | Specifies a VTGate tablet type. Must be `primary` when `snapshot` is on (see above).                                                                                    | false    | `primary`                                                 |
 | `columns`        | Comma separated list of column names that should be included in each Record's payload.<br />If the field is not empty it must contain a value of the `orderingColumn` field. | false    | all columns                                               |
 | `batchSize`      | Size of rows batch. Min is `1` and max is `100000`.                                                                                                                          | false    | `1000`                                                    |
 | `maxRetries`     | The number of reconnect retries the connector will make before giving up if a connection goes down.                                                                          | false    | `3`                                                       |

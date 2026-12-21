@@ -186,8 +186,17 @@ func TestSource_Snapshot_ChangesDuringSnapshotArrive(t *testing.T) { //nolint:pa
 		execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (int_column, text_column) values (%d, 'v%d')", table, id, id))
 	}
 
+	// The source config omits tabletType: it defaults to primary (#169), so the
+	// snapshot is allowed and reads from the primary.
+	srcCfg := make(map[string]string, len(cfg))
+	for k, v := range cfg {
+		srcCfg[k] = v
+	}
+	delete(srcCfg, ConfigTabletType)
+
 	s := new(Source)
-	is.NoErr(configureSource(ctx, s, cfg))
+	is.NoErr(configureSource(ctx, s, srcCfg))
+	is.Equal(s.config.TabletType, "primary")
 	is.NoErr(s.Open(ctx, nil))
 	t.Cleanup(func() { _ = s.Teardown(ctx) })
 
