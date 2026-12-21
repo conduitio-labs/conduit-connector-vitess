@@ -24,6 +24,8 @@ import (
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/query"
+	"vitess.io/vitess/go/vt/proto/topodata"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtctl/vtctlclient"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 )
@@ -160,7 +162,7 @@ func snapshotRuns(params CombinedParams) bool {
 // come from tablets at different binlog positions; changes between them are
 // lost. allowReplicaLossWindow accepts that, loudly.
 func checkSnapshotTabletType(ctx context.Context, params CombinedParams) error {
-	if !snapshotRuns(params) || strings.EqualFold(params.TabletType, "primary") {
+	if !snapshotRuns(params) || isPrimary(params.TabletType) {
 		return nil
 	}
 
@@ -188,4 +190,12 @@ func checkSnapshotTabletType(ctx context.Context, params CombinedParams) error {
 		Fix: "set tabletType: primary, or disable the snapshot (snapshot: false), or set " +
 			"snapshot.allowReplicaLossWindow: true and accept the loss window",
 	}
+}
+
+// isPrimary reports whether tabletType is the primary by the Vitess enum, so
+// the alias "master" counts. An empty or unknown value is not primary.
+func isPrimary(tabletType string) bool {
+	parsed, err := topoproto.ParseTabletType(tabletType)
+
+	return err == nil && parsed == topodata.TabletType_PRIMARY
 }

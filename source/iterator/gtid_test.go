@@ -29,6 +29,7 @@ import (
 	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/proto/binlogdata"
 	"vitess.io/vitess/go/vt/proto/query"
+	"vitess.io/vitess/go/vt/proto/topodata"
 )
 
 func testStartGtids() []*binlogdata.ShardGtid {
@@ -288,6 +289,9 @@ func TestNewCombined_SnapshotTabletType(t *testing.T) {
 		{"replica, resuming CDC", CombinedParams{Snapshot: true, TabletType: "replica", Position: cdcPos}, false},
 		{"replica, opt-in", CombinedParams{Snapshot: true, TabletType: "replica", AllowReplicaLossWindow: true}, false},
 		{"primary, snapshot on", CombinedParams{Snapshot: true, TabletType: "primary"}, false},
+		{"master is the primary's alias", CombinedParams{Snapshot: true, TabletType: "master"}, false},
+		{"MASTER, snapshot on", CombinedParams{Snapshot: true, TabletType: "MASTER"}, false},
+		{"upper case REPLICA, snapshot on", CombinedParams{Snapshot: true, TabletType: "REPLICA"}, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -310,7 +314,13 @@ func TestNewCombined_SnapshotTabletType(t *testing.T) {
 
 			// NewCombined itself refuses, before it dials.
 			tt.params.Address = "127.0.0.1:1"
-			_, err = NewCombined(context.Background(), tt.params)
+			// Positive, so that a NewCombined that skips the check fails by
+			// assertion, not by a panic in the retrying dialer.
+			tt.params.RetryTimeout = time.Millisecond
+			tt.params.MaxRetries = 0
+			dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			_, err = NewCombined(dialCtx, tt.params)
 			is.Equal(CodeOf(err), CodeSnapshotOnNonPrimary)
 		})
 	}
@@ -329,4 +339,37 @@ func TestCheckSnapshotTabletType_OptInWarns(t *testing.T) {
 	}))
 	is.True(strings.Contains(buf.String(), "warn"))
 	is.True(strings.Contains(buf.String(), "allowReplicaLossWindow"))
+}
+
+// The tablet type VStream is opened with comes from the Vitess enum:
+// case-insensitive, with aliases. A lower-case name used to become UNKNOWN,
+// which vtgate routes to the primary.
+func TestVstreamTabletType(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		in   string
+		want topodata.TabletType
+	}{
+		{"replica", topodata.TabletType_REPLICA},
+		{"REPLICA", topodata.TabletType_REPLICA},
+		{"rdonly", topodata.TabletType_RDONLY},
+		{"RDONLY", topodata.TabletType_RDONLY},
+		{"primary", topodata.TabletType_PRIMARY},
+		{"master", topodata.TabletType_PRIMARY},
+		{"", topodata.TabletType_PRIMARY},
+	}
+	for _, tt := range tests {
+		t.Run(tt.in, func(t *testing.T) {
+			t.Parallel()
+			is := is.New(t)
+
+			got, err := vstreamTabletType(tt.in)
+			is.NoErr(err)
+			is.Equal(got, tt.want)
+		})
+	}
+
+	_, err := vstreamTabletType("bogus")
+	is.New(t).Equal(CodeOf(err), CodeInvalidTabletType)
 }

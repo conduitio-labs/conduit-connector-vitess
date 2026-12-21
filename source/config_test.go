@@ -149,6 +149,8 @@ func TestConfig_TabletTypeDefaultAndValidation(t *testing.T) {
 		{name: "explicit empty string means primary", cfg: base(str("")), wantType: "primary"},
 		{name: "replica is kept", cfg: base(str("replica")), wantType: "replica"},
 		{name: "case is normalised", cfg: base(str("RDONLY")), wantType: "rdonly"},
+		{name: "master is the alias of primary", cfg: base(str("master")), wantType: "primary"},
+		{name: "MASTER is the alias of primary", cfg: base(str("MASTER")), wantType: "primary"},
 		{name: "invalid tablet type", cfg: base(str("bogus")), wantCode: iterator.CodeInvalidTabletType, wantPath: "tabletType"},
 		{
 			name: "invalid address",
@@ -181,6 +183,44 @@ func TestConfig_TabletTypeDefaultAndValidation(t *testing.T) {
 			}
 			if ce.Code != tt.wantCode || ce.Path != tt.wantPath {
 				t.Fatalf("got code %q path %q, want %q %q", ce.Code, ce.Path, tt.wantCode, tt.wantPath)
+			}
+		})
+	}
+}
+
+func TestConfig_AddressForms(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		addr string
+		ok   bool
+	}{
+		{"localhost:15991", true},
+		{"10.0.0.1:15991", true},
+		{"[::1]:15991", true},
+		{"vtgate_svc:15991", true}, // docker-compose style service name
+		{"vtgate.default.svc:15991", true},
+		{"localhost", false},     // missing port
+		{"localhost:", false},    // empty port
+		{"localhost:abc", false}, // bad port
+		{"localhost:0", false},
+		{"localhost:65536", false},
+		{":15991", false}, // no host
+		{"::1:15991", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.addr, func(t *testing.T) {
+			t.Parallel()
+
+			s := &Source{}
+			err := configureSource(context.Background(), s, map[string]string{
+				ConfigAddress: tt.addr, ConfigTable: "t", ConfigKeyspace: "k", ConfigOrderingColumn: "id",
+			})
+			if tt.ok != (err == nil) {
+				t.Fatalf("address %q: ok=%v, err=%v", tt.addr, tt.ok, err)
+			}
+			if !tt.ok && iterator.CodeOf(err) != iterator.CodeInvalidAddress {
+				t.Fatalf("address %q: want %s, got %v", tt.addr, iterator.CodeInvalidAddress, err)
 			}
 		})
 	}

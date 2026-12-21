@@ -69,9 +69,20 @@ with `vitess.source.snapshot_on_non_primary`. Set `tabletType: primary`, disable
 Pipelines with `snapshot: false` (change capture only) are not affected and may use `primary`, `replica` or `rdonly`.
 A pipeline that resumes from a change-capture position is not affected either.
 
-Upgrading from v0.1.x: the source now validates `address` and `tabletType` (`vitess.source.invalid_address`,
-`vitess.source.invalid_tablet_type`) and applies the `primary` default, which it documented but did not apply. A pipeline
-that snapshots from an explicit `replica` or `rdonly` now fails to open until one of the three options above is chosen.
+Upgrading from v0.1.x:
+- The source now validates `address` and `tabletType` (`vitess.source.invalid_address`,
+  `vitess.source.invalid_tablet_type`) and applies the `primary` default, which it documented but did not apply.
+  `address` accepts what the Go dialer accepts: host names with `_`, IPv6 literals such as `[::1]:15991`, and a port
+  from 1 to 65535. `tabletType` goes through the Vitess tablet type enum, so `master` is `primary`.
+- A pipeline that snapshots from an explicit `replica` or `rdonly` now fails to open until one of the three options
+  above is chosen.
+- Where change capture runs: `tabletType` is now resolved case-insensitively. Before, a lower-case `replica` or `rdonly`
+  was not recognised, vtgate treated it as unknown and streamed from the primary, while upper-case `REPLICA` streamed
+  from a replica. Now both stream from a replica. A pipeline that had `replica` in lower case and relied on that
+  moves its change stream from the primary to a replica; a pipeline with upper-case `REPLICA` stays where it was.
+- If your vtgate runs with `--default_tablet_type=replica` and the source omitted `tabletType`, snapshot reads came
+  from replicas; they now always come from the primary (the default is `primary`). This closes the loss window and adds
+  read load to the primary during the snapshot.
 
 ### Positions and upgrading from v0.1.x
 

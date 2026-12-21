@@ -29,6 +29,7 @@ import (
 	"vitess.io/vitess/go/vt/proto/query"
 	"vitess.io/vitess/go/vt/proto/topodata"
 	"vitess.io/vitess/go/vt/proto/vtgate"
+	"vitess.io/vitess/go/vt/topo/topoproto"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 
 	// we need the goqu/v9/dialect/mysql to work with the mysql dialect.
@@ -202,7 +203,10 @@ func (c *cdc) setupVStream(ctx context.Context, params cdcParams) error {
 		}},
 	}
 
-	tabletType := topodata.TabletType(topodata.TabletType_value[params.TabletType])
+	tabletType, err := vstreamTabletType(params.TabletType)
+	if err != nil {
+		return err
+	}
 
 	reader, err := params.Conn.VStream(ctx, tabletType, vgtid, filter, &vtgate.VStreamFlags{
 		MinimizeSkew: false,
@@ -462,4 +466,26 @@ func (c *cdc) transformValuesToNative(row []sqltypes.Value) (opencdc.StructuredD
 	return opencdc.StructuredData{
 		c.keyColumn: transformedRow[c.keyColumn],
 	}, transformedRow[c.orderingColumn], opencdc.StructuredData(transformedRow), nil
+}
+
+// vstreamTabletType resolves the configured tablet type to the enum VStream
+// takes. The enum lookup is case-insensitive and knows the aliases ("master").
+// A lower-case name used to miss the upper-case map, become UNKNOWN, and be
+// routed by vtgate to the primary, so a "replica" configuration streamed from
+// the primary. An empty value is primary.
+func vstreamTabletType(tabletType string) (topodata.TabletType, error) {
+	if tabletType == "" {
+		return topodata.TabletType_PRIMARY, nil
+	}
+
+	parsed, err := topoproto.ParseTabletType(tabletType)
+	if err != nil || parsed == topodata.TabletType_UNKNOWN {
+		return topodata.TabletType_UNKNOWN, &CodedError{
+			Code: CodeInvalidTabletType, Path: "tabletType",
+			Message: fmt.Sprintf("unknown tablet type %q", tabletType),
+			Fix:     "set tabletType to a Vitess tablet type: primary, replica or rdonly",
+		}
+	}
+
+	return parsed, nil
 }

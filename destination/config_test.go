@@ -73,3 +73,33 @@ func TestConfigValidate(t *testing.T) {
 		})
 	}
 }
+
+// The address check is shared with the source: it accepts what net.Dial does
+// (IPv6 literals, underscores in host names) and rejects a missing or bad port.
+func TestConfigValidate_AddressForms(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		addr string
+		ok   bool
+	}{
+		{"[::1]:15991", true},
+		{"vtgate_svc:15991", true},
+		{"localhost", false},
+		{"localhost:abc", false},
+		{"localhost:70000", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.addr, func(t *testing.T) {
+			t.Parallel()
+
+			cfg := &Config{
+				Config:    config.Config{Address: tt.addr, Table: "users", Keyspace: "test"},
+				KeyColumn: "id",
+			}
+			if err := cfg.validate(); tt.ok != (err == nil) {
+				t.Fatalf("address %q: ok=%v, err=%v", tt.addr, tt.ok, err)
+			}
+		})
+	}
+}

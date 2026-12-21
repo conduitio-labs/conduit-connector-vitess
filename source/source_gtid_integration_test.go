@@ -56,7 +56,7 @@ func execSQL(ctx context.Context, t *testing.T, cfg map[string]string, q string)
 
 	var lastErr error
 	// Retry only while the vschema of a table that was just created loads.
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
 		if _, lastErr = session.Execute(ctx, q, nil); lastErr == nil {
 			return
 		}
@@ -88,7 +88,7 @@ func waitTableReadable(ctx context.Context, t *testing.T, cfg map[string]string,
 	)
 
 	var lastErr error
-	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+	for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
 		var stream sqltypes.ResultStream
 		if stream, lastErr = session.StreamExecute(ctx, "select * from "+table+" order by "+cfg[ConfigOrderingColumn]+" asc limit 2", nil); lastErr != nil {
 			continue
@@ -103,7 +103,7 @@ func waitTableReadable(ctx context.Context, t *testing.T, cfg map[string]string,
 			return
 		}
 	}
-	t.Fatalf("table %s not readable after 30s: %v", table, lastErr)
+	t.Fatalf("table %s not readable after 90s: %v", table, lastErr)
 }
 
 // seen is a change that reached the test through the source.
