@@ -133,7 +133,7 @@ func TestSource_Snapshot_Success(t *testing.T) {
 	is.NoErr(err)
 
 	// Start first time with nil position.
-	err = s.Open(ctx, nil)
+	err = openFirstRun(ctx, s)
 
 	is.NoErr(err)
 
@@ -191,7 +191,7 @@ func TestSource_Snapshot_Continue(t *testing.T) {
 	is.NoErr(err)
 
 	// Start first time with nil position.
-	err = s.Open(ctx, nil)
+	err = openFirstRun(ctx, s)
 	is.NoErr(err)
 
 	// Check first read.
@@ -251,7 +251,7 @@ func TestSource_CDC_Success(t *testing.T) {
 	is.NoErr(err)
 
 	// Start first time with nil position.
-	err = s.Open(ctx, nil)
+	err = openFirstRun(ctx, s)
 	is.NoErr(err)
 
 	// switch to CDC iterator
@@ -335,7 +335,7 @@ func TestSource_Snapshot_Empty_Table(t *testing.T) {
 	is.NoErr(err)
 
 	// Start first time with nil position.
-	err = s.Open(ctx, nil)
+	err = openFirstRun(ctx, s)
 	is.NoErr(err)
 
 	// Check read from empty table.

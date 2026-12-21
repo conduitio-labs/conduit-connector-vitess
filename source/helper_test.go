@@ -37,3 +37,15 @@ func configureSource(ctx context.Context, c sdk.Source, cfg map[string]string) e
 
 	return sdk.Util.ParseConfig(ctx, cfg, c.Config(), spec.SourceParams)
 }
+
+// openFirstRun opens s the way Conduit starts a connector that was just
+// created: LifecycleOnCreated, then Open with no position. An Open with no
+// position on its own is a restart before the first ack, which the source
+// refuses (#186).
+func openFirstRun(ctx context.Context, s sdk.Source) error {
+	if err := s.LifecycleOnCreated(ctx, nil); err != nil {
+		return err
+	}
+
+	return s.Open(ctx, nil)
+}

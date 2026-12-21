@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/conduitio/conduit-commons/config"
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"google.golang.org/grpc/codes"
@@ -47,6 +48,10 @@ type Source struct {
 	// observe the iterator without racing the SDK's read-ahead.
 	wrapIterator func(Iterator) Iterator
 	config       Config
+	// created is set by LifecycleOnCreated: Conduit is starting this
+	// connector for the first time, so an Open without a position is a real
+	// first start and not a restart before the first ack.
+	created bool
 }
 
 // NewSource creates new instance of the Source.
@@ -59,10 +64,37 @@ func (s *Source) Config() sdk.SourceConfig {
 	return &s.config
 }
 
+// LifecycleOnCreated records that Conduit is starting this connector for the
+// first time. Conduit calls it after Configure and before Open, once in the
+// lifetime of a connector, on the same plugin instance as that Open; a restart
+// does not call it again.
+func (s *Source) LifecycleOnCreated(context.Context, config.Config) error {
+	s.created = true
+
+	return nil
+}
+
 // Open makes sure everything is prepared to read records.
+//
+// An Open without a position that is not the connector's first start is
+// refused with [iterator.CodeStartPositionLost]. Conduit saves a source
+// position only when a record is acked, so a restart before the first ack
+// opens with no position. If an earlier run captured a start point (the GTID
+// set of its Open, or the snapshot taken from it), that point is lost, and
+// starting again from the present would skip every change since then with
+// snapshot off, and every delete since then with snapshot on (#186). The
+// source cannot tell that case from a failed first start or a restart before
+// any change, so it refuses all three (see startPositionLostError).
 func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) (err error) {
+	// Invariant 3: a restart before the first ack never starts from the
+	// present. Fail closed; the operator resets deliberately.
+	// guard: start-position-lost-fails-closed tests=^(TestSource_Open_RestartWithoutPositionFailsClosed|TestSource_RestartBeforeFirstAckFailsClosed|TestSource_Open_FailedFirstStartIsRefusedWithAnAccurateMessage)$
+	if len(sdkPosition) == 0 && !s.created {
+		return startPositionLostError(s.config.Snapshot)
+	}
+
 	var position *iterator.Position
-	if sdkPosition != nil {
+	if len(sdkPosition) > 0 {
 		position, err = iterator.ParsePosition(sdkPosition)
 		if err != nil {
 			return fmt.Errorf("parse position: %w", err)
@@ -95,6 +127,39 @@ func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) (err er
 	}
 
 	return nil
+}
+
+// startPositionLostError is the refusal of an Open without a position that is
+// not the connector's first start.
+//
+// The message does not claim that an earlier run read anything: Conduit marks
+// a connector as started (and stops calling LifecycleOnCreated) before the
+// plugin's first Open, and keeps the mark when that Open fails. So a first
+// start that failed (bad configuration, vtgate down) and a restart of a source
+// whose table had no change yet are refused too. The connector cannot tell
+// them from a restart that lost its start point, so it fails closed in every
+// case.
+func startPositionLostError(snapshot bool) error {
+	unsafe := "starting from the present now would skip every insert, update and delete made since then"
+	reset := "a source with snapshot off starts from the present, so changes made before the reset are not delivered"
+	if snapshot {
+		unsafe = "snapshotting again now would recover inserts and updates but not deletes made since then"
+		reset = "a source with snapshot on (the default) re-reads the table, which recovers inserts and updates but not " +
+			"rows deleted upstream in the meantime"
+	}
+
+	return &iterator.CodedError{
+		Code: iterator.CodeStartPositionLost,
+		Path: ConfigSnapshot,
+		Message: "the source has no saved position and this is not the connector's first start, so the changes made " +
+			"since its first start cannot be proven delivered; " + unsafe + ". " +
+			"This also happens when the first start failed (for example on a bad configuration or an unreachable vtgate) " +
+			"or when no record was acknowledged before the restart (a table with no changes yet); " +
+			"editing the configuration does not clear it",
+		Fix: "reset the source deliberately: recreate the source connector under a new ID, or reset the pipeline's " +
+			"saved position, then start the pipeline. After the reset " + reset + ". " +
+			"See \"Restart before the first acknowledgement\" in the README and ConduitIO/conduit#3813",
+	}
 }
 
 // Read fetches a record from an iterator.

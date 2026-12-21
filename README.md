@@ -107,6 +107,41 @@ absorbs this. With `snapshot: false` and no saved position, the source starts at
 opens, read the same way as for the snapshot; if that read fails the source stops with
 `vitess.source.gtid_capture_failed`.
 
+#### Restart before the first acknowledgement
+
+Conduit saves a source position only when a record is acknowledged. A pipeline that stops before its first
+acknowledgement (a destination that fails from the start, a crash, a deploy while the table is quiet) restarts with no
+position, and the start point of the earlier run is gone. Starting again from the present would lose changes: with
+`snapshot: false` every insert, update and delete made since the first start, and with the snapshot on every delete made
+since then (the second snapshot does not see deleted rows). So the source tells a first start from a restart: Conduit
+calls the connector's `LifecycleOnCreated` once, when a new connector starts for the first time, and not again on a
+restart. An open with no position that did not follow it is refused with `vitess.source.start_position_lost` (path
+`snapshot`): there is no saved position and this is not the connector's first start, so the changes made since the first
+start cannot be proven delivered.
+
+The source cannot tell a lost start point from two harmless cases, and refuses them too:
+
+- **The first start failed.** Conduit marks the connector as started before the source opens, and keeps the mark when
+  the open fails (a wrong `address`, `table` or credentials, vtgate unreachable). The next start is refused, although
+  nothing was read. Editing the configuration does not clear it: a changed configuration is an update, not a creation.
+- **No record was acknowledged yet.** A pipeline restarted before its table had any change (or before the destination
+  acknowledged one) has no saved position and is refused, although nothing was missed.
+
+To continue, reset the source deliberately: recreate the source connector under a new ID (Conduit then calls
+`LifecycleOnCreated` again), or reset the pipeline's saved position, and start the pipeline. With the snapshot on (the
+default) the source then re-reads the table, which recovers inserts and updates but not rows deleted upstream in the
+meantime; with `snapshot: false` it starts from the present, and changes made before the reset are not delivered. See
+[Resetting a position](#resetting-a-position).
+
+Not closed by the connector: Conduit stores that the connector has started within about a second of the first start (its
+persister delay), so a Conduit crash inside that window makes the next start look like a first start again, and a
+change-capture-only source starts from the present. The fix belongs in Conduit and is tracked in
+[ConduitIO/conduit#3813](https://github.com/ConduitIO/conduit/issues/3813).
+
+Upgrading from v0.2.0: a pipeline that ran on v0.2.0 and never acknowledged a record restarts with no position and is
+refused; v0.2.0 would have started again from the present. Reset it deliberately. A pipeline with a saved position is not
+affected. Refs #186.
+
 ### Positions and upgrading from v0.1.x
 
 Positions carry a `version` (2 from v0.2.0). A snapshot position written by v0.1.x has no start GTID, so the source
@@ -135,7 +170,7 @@ A change-capture-only source can turn the snapshot on for the reset and leave it
 saved, the source resumes from it and does not snapshot again, whatever `snapshot` says.
 
 Error codes: `vitess.source.position_missing_gtid`, `vitess.source.snapshot_on_non_primary`, `vitess.source.position_current_gtid`, `vitess.source.invalid_address`, `vitess.source.invalid_tablet_type`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
-before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID), `vitess.source.key_column_missing` (an update without the key column, see [Updates that change the key](#updates-that-change-the-key)).
+before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID), `vitess.source.key_column_missing` (an update without the key column, see [Updates that change the key](#updates-that-change-the-key)), `vitess.source.start_position_lost` (a restart before the first acknowledgement, see [Restart before the first acknowledgement](#restart-before-the-first-acknowledgement)).
 
 ### Configuration Options
 

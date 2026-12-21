@@ -223,7 +223,7 @@ func TestSource_Snapshot_ChangesDuringSnapshotArrive(t *testing.T) { //nolint:pa
 	s := new(Source)
 	is.NoErr(configureSource(ctx, s, srcCfg))
 	is.Equal(s.config.TabletType, "primary")
-	is.NoErr(s.Open(ctx, nil))
+	is.NoErr(openFirstRun(ctx, s))
 	t.Cleanup(func() { _ = s.Teardown(ctx) })
 
 	// Writes made after Open and before the first snapshot read: the captured
@@ -277,7 +277,7 @@ func TestSource_RestartAfterSwitchBeforeFirstCDCAck(t *testing.T) { //nolint:par
 
 	s1 := new(Source)
 	is.NoErr(configureSource(ctx, s1, cfg))
-	is.NoErr(s1.Open(ctx, nil))
+	is.NoErr(openFirstRun(ctx, s1))
 
 	var last opencdc.Record
 	for range 3 {
@@ -389,7 +389,7 @@ func TestSource_CDC_MultiStatementTransaction(t *testing.T) { //nolint:parallelt
 
 	s := new(Source)
 	is.NoErr(configureSource(ctx, s, cfg))
-	is.NoErr(s.Open(ctx, nil))
+	is.NoErr(openFirstRun(ctx, s))
 	t.Cleanup(func() { _ = s.Teardown(ctx) })
 
 	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
@@ -449,7 +449,7 @@ func TestSource_CDC_RestartAfterPartialTransactionAck(t *testing.T) { //nolint:p
 
 	s := new(Source)
 	is.NoErr(configureSource(ctx, s, cfg))
-	is.NoErr(s.Open(ctx, nil))
+	is.NoErr(openFirstRun(ctx, s))
 
 	// The transaction is the first change after Open, with no sentinel before
 	// it, and is written right away; the start GTID was captured in Open, so
@@ -547,7 +547,7 @@ func TestSource_CDC_MultiRowEventOnOneShard(t *testing.T) { //nolint:paralleltes
 
 	s := new(Source)
 	is.NoErr(configureSource(ctx, s, cfg))
-	is.NoErr(s.Open(ctx, nil))
+	is.NoErr(openFirstRun(ctx, s))
 	t.Cleanup(func() { _ = s.Teardown(ctx) })
 
 	// The three-row update is one ROW event; the second statement, on the same
@@ -668,7 +668,7 @@ func TestSource_Teardown_EndsPromptlyAndLeaksNothing(t *testing.T) { //nolint:pa
 			}}
 			src := sdk.SourceWithMiddleware(inner)
 			is.NoErr(configureSource(ctx, src, cfg))
-			is.NoErr(src.Open(ctx, nil))
+			is.NoErr(openFirstRun(ctx, src))
 
 			// Reads in flight, as the engine does.
 			readCtx, cancelRead := context.WithCancel(ctx)
@@ -743,7 +743,7 @@ func TestSource_Stop_PassthroughModeEndsCleanly(t *testing.T) { //nolint:paralle
 
 	src := NewSource()
 	is.NoErr(configureSource(ctx, src, cfg))
-	is.NoErr(src.Open(ctx, nil))
+	is.NoErr(openFirstRun(ctx, src))
 	t.Cleanup(func() { _ = src.Teardown(ctx) })
 
 	// What the SDK's runRead does: one context for every Read, cancelled at Stop.
@@ -843,7 +843,7 @@ func TestSource_Stop_PassthroughModeDuringSnapshotEndsCleanly(t *testing.T) { //
 
 	src := NewSource()
 	is.NoErr(configureSource(ctx, src, cfg))
-	is.NoErr(src.Open(ctx, nil))
+	is.NoErr(openFirstRun(ctx, src))
 	t.Cleanup(func() { _ = src.Teardown(ctx) })
 
 	// A logger on the Read context: a stop is not a fault, so it must not log a
@@ -913,7 +913,7 @@ func TestSource_Stop_DefaultBatchingIsUnchanged(t *testing.T) { //nolint:paralle
 
 	src := NewSource()
 	is.NoErr(configureSource(ctx, src, cfg))
-	is.NoErr(src.Open(ctx, nil))
+	is.NoErr(openFirstRun(ctx, src))
 
 	readCtx, stop := context.WithCancel(ctx)
 	defer stop()
