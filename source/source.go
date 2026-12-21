@@ -21,6 +21,10 @@ import (
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	vtrpcpb "vitess.io/vitess/go/vt/proto/vtrpc"
+	"vitess.io/vitess/go/vt/vterrors"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
 )
@@ -122,13 +126,14 @@ func (s *Source) Read(ctx context.Context) (opencdc.Record, error) {
 // another reason (a deadline) keeps its own error, so a stall is not clean.
 //
 // The SDK returns nil for a Canceled Read without logging, so a real fault that
-// coincides with a stop would vanish. Unless the error is the iterator's own
-// stop signal or already is a cancellation, it is logged at Warn here. No record
+// coincides with a stop would vanish. Unless the error is part of the stop
+// itself (see isPartOfStop), it is logged at Warn here. No record
 // is lost either way: the failed Read delivered none, and the fault comes back
 // on the next run if it persists.
 func readError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		if !errors.Is(err, iterator.ErrStopped) && !errors.Is(err, context.Canceled) {
+		// guard: stop-warn-only-for-a-fault tests=^TestReadError_LogsAFaultThatCoincidesWithAStop$
+		if !isPartOfStop(ctxErr, err) {
 			sdk.Logger(ctx).Warn().Err(err).
 				Msg("read failed while the source was stopping; treated as a stop")
 		}
@@ -138,6 +143,42 @@ func readError(ctx context.Context, err error) error {
 	}
 
 	return err
+}
+
+// isPartOfStop reports whether err is the expected result of the stop that
+// ended the Read context (ctxErr), so that it needs no Warn: the iterator's own
+// stop signal, a context cancellation, or the gRPC Canceled status of a call
+// that our own cancellation interrupted (the snapshot's StreamExecute).
+//
+// A gRPC Canceled counts only when ctxErr is context.Canceled, that is, when
+// this source cancelled the Read context itself. On a context that ended any
+// other way (a deadline) it could be a server-side cancel, which must be
+// logged, and on a live context readError is not reached at all, so a
+// server-side cancel there is returned as the real error it is.
+func isPartOfStop(ctxErr, err error) bool {
+	// guard: stop-signal-is-not-warned tests=^TestReadError_LogsAFaultThatCoincidesWithAStop$
+	if errors.Is(err, iterator.ErrStopped) || errors.Is(err, context.Canceled) {
+		return true
+	}
+
+	// guard: grpc-canceled-quiet-only-on-own-stop tests=^TestReadError_LogsAFaultThatCoincidesWithAStop$
+	return errors.Is(ctxErr, context.Canceled) && isGRPCCanceled(err)
+}
+
+// isGRPCCanceled reports whether err carries a Canceled status, either a plain
+// gRPC status or the vtgate error vitess builds from one (the snapshot's
+// StreamExecute fails with the latter: "Code: CANCELED / rpc error: code =
+// Canceled desc = context canceled"). status.FromError does not see through the
+// vitess error, and vterrors.Code does not see through fmt's %w wrapping, so
+// both are checked, the second with errors.As.
+func isGRPCCanceled(err error) bool {
+	if st, ok := status.FromError(err); ok && st.Code() == codes.Canceled {
+		return true
+	}
+
+	var coded vterrors.ErrorWithCode
+
+	return errors.As(err, &coded) && coded.ErrorCode() == vtrpcpb.Code_CANCELED
 }
 
 // Ack does nothing. We don't need acks for the Snapshot or CDC iterators.
