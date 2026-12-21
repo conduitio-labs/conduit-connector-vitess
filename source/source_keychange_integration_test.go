@@ -65,7 +65,7 @@ func TestSource_CDC_KeyChangeRemovesTheOldRow(t *testing.T) { //nolint:parallelt
 
 			s := new(Source)
 			is.NoErr(configureSource(ctx, s, cfg))
-			is.NoErr(s.Open(ctx, nil))
+			is.NoErr(openFirstRun(ctx, s))
 			t.Cleanup(func() { _ = s.Teardown(ctx) })
 
 			// Every row has the same vindex value, so in the sharded case all of them
