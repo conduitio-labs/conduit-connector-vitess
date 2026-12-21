@@ -38,6 +38,9 @@ const (
 	// the snapshot). Continuing would start CDC from "now" and lose the writes
 	// made while the snapshot ran.
 	CodePositionMissingGTID = "vitess.source.position_missing_gtid"
+	// CodePositionCurrentGTID is returned when a saved position holds the GTID
+	// "current" for a shard.
+	CodePositionCurrentGTID = "vitess.source.position_current_gtid"
 	// CodeInvalidAddress is returned when address is not hostname:port.
 	CodeInvalidAddress = "vitess.source.invalid_address"
 	// CodeInvalidTabletType is returned when tabletType is not a known tablet type.

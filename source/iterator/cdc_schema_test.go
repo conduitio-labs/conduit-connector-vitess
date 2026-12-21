@@ -85,7 +85,7 @@ func strp(s string) *string { return &s }
 // Before has cannot occur through this connector, because it always emits
 // every column.
 //
-// The record is built from a VEvent by processRowEvent, as the vstream
+// The record is built from a VEvent by processTransaction, as the vstream
 // listener does, then read through the SDK's default middleware chain.
 func TestCDC_UpdateWithNullInOneImage_SurvivesSDKSchemaChain(t *testing.T) {
 	t.Parallel()
@@ -131,12 +131,15 @@ func TestCDC_UpdateWithNullInOneImage_SurvivesSDKSchemaChain(t *testing.T) {
 				position:       &Position{Mode: ModeCDC, Keyspace: "test"},
 				records:        make(chan opencdc.Record, 1),
 			}
-			is.NoErr(c.processRowEvent(&binlogdata.VEvent{
-				Type: binlogdata.VEventType_ROW,
-				RowEvent: &binlogdata.RowEvent{
-					RowChanges: []*binlogdata.RowChange{{Before: tc.before, After: tc.after}},
+			is.NoErr(c.processTransaction([]pendingRow{{
+				fields: fields,
+				event: &binlogdata.VEvent{
+					Type: binlogdata.VEventType_ROW,
+					RowEvent: &binlogdata.RowEvent{
+						RowChanges: []*binlogdata.RowChange{{Before: tc.before, After: tc.after}},
+					},
 				},
-			}))
+			}}, nil))
 			rec := <-c.records
 			is.Equal(rec.Operation, opencdc.OperationUpdate)
 

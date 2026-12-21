@@ -60,7 +60,7 @@ type cdc struct {
 	failed error
 	// pendingRows are the ROW events of the transaction being read, in order;
 	// only the listen goroutine touches it.
-	pendingRows    []*binlogdata.VEvent
+	pendingRows    []pendingRow
 	table          string
 	keyColumn      string
 	orderingColumn string
@@ -330,7 +330,7 @@ func (c *cdc) listen(ctx context.Context) {
 					// iterator, not in this loop, because a transaction can
 					// span several Recv calls.
 					// guard: cdc-keeps-all-row-events tests=^TestCDC_AllRowEventsOfATransactionAreDelivered$
-					c.pendingRows = append(c.pendingRows, event)
+					c.pendingRows = append(c.pendingRows, pendingRow{event: event, fields: c.fields})
 
 				default:
 				}
@@ -381,40 +381,58 @@ func gtidsString(gtids []*binlogdata.ShardGtid) string {
 // (#172). Only the last record carries the GTID after the commit: its ack means
 // the whole transaction was handled, because acks arrive in order.
 // guard: cdc-partial-ack-resumes-before-transaction tests=^TestSource_CDC_RestartAfterPartialTransactionAck$
-func (c *cdc) processTransaction(events []*binlogdata.VEvent, postGtids []*binlogdata.ShardGtid) error {
-	var changes []*binlogdata.RowChange
-	for _, event := range events {
-		changes = append(changes, event.RowEvent.RowChanges...)
+func (c *cdc) processTransaction(rows []pendingRow, postGtids []*binlogdata.ShardGtid) error {
+	type change struct {
+		change *binlogdata.RowChange
+		fields []*query.Field
 	}
 
+	var changes []change
+	for _, row := range rows {
+		for _, rc := range row.event.RowEvent.RowChanges {
+			changes = append(changes, change{change: rc, fields: row.fields})
+		}
+	}
+
+	// Each row is decoded with the fields that were current when its event
+	// arrived; a FIELD event later in the transaction must not re-type it.
+	latestFields := c.fields
+	defer func() { c.fields = latestFields }()
+
 	preGtids := c.position.ShardGtids
-	for i, change := range changes {
+	txGtid := gtidsString(postGtids)
+	for i, ch := range changes {
 		c.position.ShardGtids = preGtids
 		if i == len(changes)-1 {
 			c.position.ShardGtids = postGtids
 		}
 
-		if err := c.processRowChange(change); err != nil {
+		// tx_gtid and tx_row make the position of every record unique: the
+		// resume GTIDs of the records on either side of a transaction boundary,
+		// or of one row changed twice in a transaction, can be equal, and
+		// Conduit refuses two records with the same position
+		// (pipeline.duplicate_source_position). Resume ignores both.
+		c.position.TxGtid, c.position.TxRow = txGtid, i
+		c.fields = ch.fields
+
+		if err := c.processRowChange(ch.change); err != nil {
 			return err
 		}
 	}
 
-	// A transaction without rows for this table still moves the position.
+	// Only transactions with rows for this table get here (see listen): a
+	// VGTID without rows does not move the position.
 	c.position.ShardGtids = postGtids
+	c.position.TxGtid, c.position.TxRow = "", 0
 
 	return nil
 }
 
-// processRowEvent processes the changes of one ROW event with the iterator's
-// current position.
-func (c *cdc) processRowEvent(event *binlogdata.VEvent) error {
-	for _, change := range event.RowEvent.RowChanges {
-		if err := c.processRowChange(change); err != nil {
-			return err
-		}
-	}
-
-	return nil
+// pendingRow is a ROW event waiting for the VGTID that closes its transaction,
+// with the fields that applied when it arrived.
+type pendingRow struct {
+	event  *binlogdata.VEvent
+	fields []*query.Field
 }
 
 // processRowChange makes the row of change trusted, constructs the resulting
