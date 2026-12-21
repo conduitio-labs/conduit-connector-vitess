@@ -8,7 +8,7 @@ VITESS_ADDRESS ?= localhost:33575
 # tests stay skipped (VITESS_ADDRESS unset in the run above): they fail on main
 # for reasons unrelated to this, so enabling them would turn CI red. These guard
 # the start-GTID capture (#163) and must not be skipped.
-GTID_TESTS = ^TestSource_(Snapshot_ChangesDuringSnapshotArrive|RestartAfterSwitchBeforeFirstCDCAck|CDC_MultiStatementTransaction)$$
+GTID_TESTS = ^TestSource_(Snapshot_ChangesDuringSnapshotArrive|RestartAfterSwitchBeforeFirstCDCAck|CDC_MultiStatementTransaction|CDC_RestartAfterPartialTransactionAck|CDC_MultiRowEventOnOneShard)$$
 
 build:
 	go build -ldflags "-X 'github.com/conduitio-labs/conduit-connector-vitess.version=${VERSION}'" -o conduit-connector-vitess cmd/connector/main.go

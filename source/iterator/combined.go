@@ -182,6 +182,22 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 		}
 
 	case !params.Snapshot || (position != nil && position.Mode == ModeCDC):
+		if position == nil {
+			// Invariant 2: start at an explicit GTID, not at "current". A
+			// position that says "current" resumes from whatever "current" is
+			// after a restart, so a partial ack of the first transaction
+			// would skip the rest of it (#172).
+			// guard: cdc-only-start-captures-gtid tests=^TestSource_CDC_RestartAfterPartialTransactionAck$
+			startGtids, err := combined.captureGtids(ctx, params.TabletType)
+			if err != nil {
+				_ = combined.closeConn()
+
+				return nil, err
+			}
+
+			position = &Position{Mode: ModeCDC, Keyspace: params.Keyspace, ShardGtids: startGtids}
+		}
+
 		combined.cdc, err = combined.newCDC(ctx, cdcParams{
 			Conn:           combined.conn,
 			Address:        params.Address,
@@ -191,7 +207,7 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 			KeyColumn:      combined.keyColumn,
 			OrderingColumn: params.OrderingColumn,
 			Columns:        params.Columns,
-			Position:       params.Position,
+			Position:       position,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("init cdc iterator: %w", err)

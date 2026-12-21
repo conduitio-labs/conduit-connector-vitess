@@ -17,6 +17,7 @@ package iterator
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/conduitio/conduit-commons/opencdc"
 	"vitess.io/vitess/go/vt/proto/binlogdata"
@@ -59,6 +60,12 @@ type Position struct {
 	// Mode cdc: the GTID reached so far. Mode snapshot (version 2): the GTID set
 	// captured before the snapshot began, where CDC starts once it is done.
 	ShardGtids []*binlogdata.ShardGtid `json:"shard_gtids,omitempty"`
+	// TxGtid is the GTID set after the commit of the transaction the record
+	// belongs to, and TxRow the record's index in that transaction. Together
+	// they make every record's position unique; resume ignores both.
+	// Mode: cdc.
+	TxGtid string `json:"tx_gtid,omitempty"`
+	TxRow  int    `json:"tx_row,omitempty"`
 }
 
 // MarshalSDKPosition marshals the underlying position into a opencdc.Position as JSON bytes.
@@ -79,6 +86,27 @@ func (p *Position) MarshalSDKPosition() (opencdc.Position, error) {
 // "now" in its place.
 func (p *Position) checkStartGTID() error {
 	if len(p.ShardGtids) > 0 {
+		// Invariant 3: "current" is not a point to resume from. v0.1.x started
+		// change capture at "current" on every shard, and vtgate replaces it
+		// only for a shard that has sent a GTID, so a saved position can still
+		// hold it for a quiet shard; resuming starts that shard at "now" and
+		// loses its writes made while the source was down (#176).
+		// guard: position-current-gtid-fails-closed tests=^TestSource_Open_CurrentGTIDPositionFailsClosed$
+		for _, g := range p.ShardGtids {
+			if strings.EqualFold(g.GetGtid(), defaultInitialGtid) {
+				return &CodedError{
+					Code: CodePositionCurrentGTID,
+					Path: "position.shard_gtids",
+					Message: fmt.Sprintf("the saved %s position holds the GTID %q for shard %s of keyspace %s; "+
+						"resuming from it would start that shard at the present and lose the writes made while the source was down",
+						p.Mode, g.GetGtid(), g.GetShard(), g.GetKeyspace()),
+					Fix: "this position was written by connector v0.1.x before shard " + g.GetShard() + " had any change. " +
+						"Reset the source's position (delete and recreate the source connector) and start it again; " +
+						"a snapshot-enabled source re-reads the table, and a change-only source starts from the current GTID",
+				}
+			}
+		}
+
 		return nil
 	}
 

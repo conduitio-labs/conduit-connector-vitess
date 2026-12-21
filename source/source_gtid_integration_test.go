@@ -421,3 +421,169 @@ func TestSource_CDC_MultiStatementTransaction(t *testing.T) { //nolint:parallelt
 	)
 	is.Equal(missing, []seen(nil)) // every statement of the transaction arrives
 }
+
+// Invariant 2 and 3: a restart after only the first record of a transaction was
+// acked must not skip the rest of it (#172). Every record of a transaction used
+// to carry the GTID after the commit, so the position of the first record
+// already pointed past the whole transaction. The source is "killed" after the
+// first record: it is torn down with the other records unread, then reopened
+// from the first record's position. All three rows must arrive: the acked first
+// record is replayed (at-least-once). The transaction is the first one after the
+// start, which also covers a change-only start: it begins at an explicit GTID,
+// not at "current".
+//
+// guard: cdc-partial-ack-resumes-before-transaction tests=^TestSource_CDC_RestartAfterPartialTransactionAck$
+func TestSource_CDC_RestartAfterPartialTransactionAck(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	table := "conduit_cdc_partial_tx_ack"
+
+	cfg := prepareConfig(t, table)
+	cfg[ConfigSnapshot] = "false"
+	prepareGTIDTable(ctx, t, cfg, table)
+
+	s := new(Source)
+	is.NoErr(configureSource(ctx, s, cfg))
+	is.NoErr(s.Open(ctx, nil))
+
+	// The transaction is the first change after Open, with no sentinel before
+	// it, and is written right away; the start GTID was captured in Open, so
+	// it is replayed even if the stream starts later.
+	execTx(ctx, t, cfg,
+		fmt.Sprintf("insert into %s (int_column, text_column) values (201, 'a'), (202, 'b')", table),
+		fmt.Sprintf("insert into %s (int_column, text_column) values (203, 'c')", table),
+	)
+
+	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	first, err := readWithRetry(readCtx, t, s, time.Second)
+	is.NoErr(err)
+	is.Equal(first.Operation, opencdc.OperationCreate)
+	is.NoErr(s.Ack(ctx, first.Position)) // only the first record is acked
+
+	is.NoErr(s.Teardown(ctx)) // the kill: the other records were never acked
+
+	// Reopen from the acked position.
+	s2 := new(Source)
+	is.NoErr(configureSource(ctx, s2, cfg))
+	is.NoErr(s2.Open(ctx, first.Position))
+	t.Cleanup(func() { _ = s2.Teardown(ctx) })
+
+	_, missing := collect(readCtx, t, s2,
+		seen{op: opencdc.OperationCreate, id: 201, text: "a"},
+		seen{op: opencdc.OperationCreate, id: 202, text: "b"},
+		seen{op: opencdc.OperationCreate, id: 203, text: "c"},
+	)
+	// The acked record 201 is replayed too: the restart resumes before the
+	// transaction, so all three arrive.
+	is.Equal(missing, []seen(nil))
+}
+
+// Invariant 3: a saved position that holds the GTID "current" for a shard is
+// refused (#176). v0.1.x started change capture at "current", and vtgate
+// replaces it only for a shard that has sent an event, so a quiet shard keeps it
+// in the saved position; resuming would start that shard at the present.
+//
+// guard: position-current-gtid-fails-closed tests=^TestSource_Open_CurrentGTIDPositionFailsClosed$
+func TestSource_Open_CurrentGTIDPositionFailsClosed(t *testing.T) {
+	t.Parallel()
+	is := is.New(t)
+	ctx := context.Background()
+
+	cfg := map[string]string{
+		ConfigAddress:        "localhost:1", // never dialed: the position is refused first
+		ConfigTable:          "t",
+		ConfigKeyspace:       "test",
+		ConfigTabletType:     "primary",
+		ConfigOrderingColumn: "int_column",
+		ConfigKeyColumn:      "int_column",
+		ConfigMaxRetries:     "0",
+	}
+
+	s := new(Source)
+	is.NoErr(configureSource(ctx, s, cfg))
+
+	// A v0.1.x CDC position: no version, one shard has a real GTID and one
+	// never had an event.
+	// A short deadline: without the refusal Open would try to dial the
+	// unreachable address, and the test must fail by assertion, not by hanging.
+	openCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	err := s.Open(openCtx, opencdc.Position(`{"mode":"cdc","keyspace":"test","shard_gtids":[`+
+		`{"keyspace":"test","shard":"-80","gtid":"MySQL56/aaaa:1-10"},`+
+		`{"keyspace":"test","shard":"80-","gtid":"current"}]}`))
+	is.True(err != nil)
+	is.Equal(iterator.CodeOf(err), iterator.CodePositionCurrentGTID)
+	is.True(strings.Contains(err.Error(), "80-"))
+}
+
+// Invariant 3: a single ROW event that carries several rows of one shard is
+// delivered whole. Rows 201, 202 and 203 hash to the same shard (checked below
+// against the shard map), so the multi-row update is one event with three row
+// changes, which the multi-statement test cannot show (its rows are on three
+// shards).
+//
+// guard: cdc-keeps-all-row-events tests=^TestSource_CDC_MultiRowEventOnOneShard$
+func TestSource_CDC_MultiRowEventOnOneShard(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	table := "conduit_cdc_multi_row_one_shard"
+
+	cfg := prepareConfig(t, table)
+	cfg[ConfigSnapshot] = "false"
+	prepareGTIDTable(ctx, t, cfg, table)
+
+	execSQL(ctx, t, cfg, fmt.Sprintf(
+		"insert into %s (int_column, text_column) values (201, 'a'), (202, 'b'), (203, 'c')", table))
+	// The shard map: all three rows are on shard -40.
+	is.Equal(rowsOnShard(ctx, t, cfg, "-40", table, "int_column in (201, 202, 203)"), 3)
+
+	s := new(Source)
+	is.NoErr(configureSource(ctx, s, cfg))
+	is.NoErr(s.Open(ctx, nil))
+	t.Cleanup(func() { _ = s.Teardown(ctx) })
+
+	// The three-row update is one ROW event; the second statement, on the same
+	// shard, follows it, so the multi-row event is not the last one of the
+	// transaction and a listener that keeps only the last event drops it.
+	execTx(ctx, t, cfg,
+		fmt.Sprintf("update %s set text_column = 'x' where int_column in (201, 202, 203)", table),
+		fmt.Sprintf("update %s set text_column = 'y' where int_column = 201", table))
+
+	readCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+
+	_, missing := collect(readCtx, t, s,
+		seen{op: opencdc.OperationUpdate, id: 201, text: "x"},
+		seen{op: opencdc.OperationUpdate, id: 202, text: "x"},
+		seen{op: opencdc.OperationUpdate, id: 203, text: "x"},
+		seen{op: opencdc.OperationUpdate, id: 201, text: "y"},
+	)
+	is.Equal(missing, []seen(nil))
+}
+
+// rowsOnShard counts the rows of table that match where on one shard.
+func rowsOnShard(ctx context.Context, t *testing.T, cfg map[string]string, shard, table, where string) int {
+	t.Helper()
+
+	conn, err := vtgateconn.DialProtocol(ctx, grpcProtocol, cfg[ConfigAddress])
+	if err != nil {
+		t.Fatalf("dial vtgate: %v", err)
+	}
+	defer conn.Close()
+
+	session := conn.Session(fmt.Sprintf("%s:%s@primary", cfg[ConfigKeyspace], shard), nil)
+	res, err := session.Execute(ctx, fmt.Sprintf("select count(*) from %s where %s", table, where), nil)
+	if err != nil {
+		t.Fatalf("count on shard %s: %v", shard, err)
+	}
+
+	n, err := res.Rows[0][0].ToInt()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	return n
+}

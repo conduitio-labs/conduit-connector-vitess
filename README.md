@@ -83,6 +83,21 @@ Upgrading from v0.1.x:
 - If your vtgate runs with `--default_tablet_type=replica` and the source omitted `tabletType`, snapshot reads came
   from replicas; they now always come from the primary (the default is `primary`). This closes the loss window and adds
   read load to the primary during the snapshot.
+- A saved position can hold the GTID `current` for a shard that had no change before the pipeline stopped (v0.1.x
+  started change capture at `current`, and vtgate replaces it only for a shard that has sent an event). Resuming from it
+  would start that shard at the present and lose its writes made while the source was down, so the source now refuses it
+  with `vitess.source.position_current_gtid` (path `position.shard_gtids`). Reset the source's position and start again:
+  a snapshot-enabled source re-reads the table, a change-only source starts from the current GTID. Refs #176.
+
+### Transactions and restarts
+
+A transaction that changes several rows of the table is delivered as several records, in order. Only the last record of
+a transaction carries the position after the commit; the others carry the position from before it. If the pipeline stops
+after some records of a transaction were acknowledged, it resumes before that transaction and delivers it again, so the
+acknowledged records of an interrupted transaction can arrive twice (at-least-once). A destination that upserts by key
+absorbs this. With `snapshot: false` and no saved position, the source starts at the GTID the primary has executed when it
+opens, read the same way as for the snapshot; if that read fails the source stops with
+`vitess.source.gtid_capture_failed`.
 
 ### Positions and upgrading from v0.1.x
 
@@ -92,7 +107,7 @@ cannot tell where CDC must start and refuses it with `vitess.source.position_mis
 it: the snapshot reads the table again, which is safe because the destination upserts by key. Rows deleted upstream
 during the earlier snapshot are not removed from the destination. v0.1.x CDC positions are read unchanged.
 
-Error codes: `vitess.source.position_missing_gtid`, `vitess.source.snapshot_on_non_primary`, `vitess.source.invalid_address`, `vitess.source.invalid_tablet_type`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
+Error codes: `vitess.source.position_missing_gtid`, `vitess.source.snapshot_on_non_primary`, `vitess.source.position_current_gtid`, `vitess.source.invalid_address`, `vitess.source.invalid_tablet_type`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
 before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID).
 
 ### Configuration Options

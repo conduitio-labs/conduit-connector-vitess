@@ -60,7 +60,7 @@ type cdc struct {
 	failed error
 	// pendingRows are the ROW events of the transaction being read, in order;
 	// only the listen goroutine touches it.
-	pendingRows    []*binlogdata.VEvent
+	pendingRows    []pendingRow
 	table          string
 	keyColumn      string
 	orderingColumn string
@@ -92,16 +92,14 @@ func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
 		position:       params.Position,
 	}
 
-	if cdc.position == nil {
-		shardGtids, err := cdc.findAllShardsInKeyspace(ctx, params.Address, params.Keyspace)
-		if err != nil {
-			return nil, fmt.Errorf("find all shards in keyspace %q: %w", params.Keyspace, err)
-		}
-
-		cdc.position = &Position{
-			Mode:       ModeCDC,
-			Keyspace:   params.Keyspace,
-			ShardGtids: shardGtids,
+	// Invariant 2: change capture starts at an explicit GTID. "current" in a
+	// position resumes from whatever "current" is after a restart (#172, #176),
+	// so there is no fallback to it: a caller without a position is a bug.
+	if cdc.position == nil || len(cdc.position.ShardGtids) == 0 {
+		return nil, &CodedError{
+			Code:    CodePositionMissingGTID,
+			Message: "the change stream needs a start position with a GTID for every shard, and got none",
+			Fix:     "this is a bug in the connector: report it with the pipeline configuration",
 		}
 	}
 
@@ -222,27 +220,6 @@ func (c *cdc) setupVStream(ctx context.Context, params cdcParams) error {
 	return nil
 }
 
-// findAllShardsInKeyspace returns the shards of keyspace as initial CDC
-// positions at "current". It is only used when the source runs without a
-// snapshot; a snapshot's start GTIDs come from [captureShardGtids].
-func (c *cdc) findAllShardsInKeyspace(ctx context.Context, address, keyspace string) ([]*binlogdata.ShardGtid, error) {
-	shards, err := listShards(ctx, address, keyspace)
-	if err != nil {
-		return nil, err
-	}
-
-	shardGtids := make([]*binlogdata.ShardGtid, 0, len(shards))
-	for _, shard := range shards {
-		shardGtids = append(shardGtids, &binlogdata.ShardGtid{
-			Keyspace: keyspace,
-			Shard:    shard,
-			Gtid:     defaultInitialGtid,
-		})
-	}
-
-	return shardGtids, nil
-}
-
 // constructRuleFilter constructs an SQL query for the binlogdata.Filter.Rules.
 func (c *cdc) constructRuleFilter(table, orderingColumn string, columns []string) (string, error) {
 	selectDataset := goqu.Dialect("mysql").Select()
@@ -304,9 +281,7 @@ func (c *cdc) listen(ctx context.Context) {
 				case eventType == binlogdata.VEventType_VGTID && len(c.pendingRows) > 0:
 					// The VGTID closes the transaction: every ROW event since
 					// the previous one belongs to it.
-					c.position.ShardGtids = event.Vgtid.ShardGtids
-
-					err := c.processRowEvents(c.pendingRows)
+					err := c.processTransaction(c.pendingRows, event.Vgtid.ShardGtids)
 					c.pendingRows = c.pendingRows[:0]
 					if err != nil {
 						sdk.Logger(ctx).Error().Str("err", err.Error()).Msg("process row event")
@@ -332,24 +307,13 @@ func (c *cdc) listen(ctx context.Context) {
 					// iterator, not in this loop, because a transaction can
 					// span several Recv calls.
 					// guard: cdc-keeps-all-row-events tests=^TestCDC_AllRowEventsOfATransactionAreDelivered$
-					c.pendingRows = append(c.pendingRows, event)
+					c.pendingRows = append(c.pendingRows, pendingRow{event: event, fields: c.fields})
 
 				default:
 				}
 			}
 		}
 	}
-}
-
-// processRowEvents processes the row events of one transaction, in order.
-func (c *cdc) processRowEvents(events []*binlogdata.VEvent) error {
-	for _, event := range events {
-		if err := c.processRowEvent(event); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
 
 // streamError wraps an error of the VStream. A stream that fails before it
@@ -384,38 +348,101 @@ func gtidsString(gtids []*binlogdata.ShardGtid) string {
 	return strings.Join(parts, ",")
 }
 
-// processRowEvent makes rows from the event.RowEvent.RowChanges trusted,
-// constructs the resulting slice containing all needed sqltypes.Values,
-// transforms it to a opencdc.Record and sends the record to a c.records channel.
-func (c *cdc) processRowEvent(event *binlogdata.VEvent) error {
-	for _, change := range event.RowEvent.RowChanges {
-		var (
-			valuesBefore []sqltypes.Value
-			valuesAfter  []sqltypes.Value
-			operation    = opencdc.OperationCreate
-		)
-
-		switch after, before := change.After, change.Before; {
-		case after != nil && before != nil:
-			operation = opencdc.OperationUpdate
-			valuesBefore = sqltypes.MakeRowTrusted(c.fields, before)
-			valuesAfter = sqltypes.MakeRowTrusted(c.fields, after)
-
-		case before != nil:
-			operation = opencdc.OperationDelete
-			valuesAfter = sqltypes.MakeRowTrusted(c.fields, before)
-
-		default:
-			valuesAfter = sqltypes.MakeRowTrusted(c.fields, after)
-		}
-
-		record, err := c.transformRowsToRecord(valuesBefore, valuesAfter, operation)
-		if err != nil {
-			return fmt.Errorf("transform rows to record: %w", err)
-		}
-
-		c.records <- record
+// processTransaction emits the records of one transaction, in order, and then
+// moves the iterator's position to the GTID the VGTID event reports.
+//
+// Invariant 2: a record's position is the point to resume from once that record
+// is acked. Every record of the transaction except the last carries the GTID
+// from before the transaction, so a restart after a partial ack replays the
+// transaction (at-least-once, invariant 3) instead of skipping the rest of it
+// (#172). Only the last record carries the GTID after the commit: its ack means
+// the whole transaction was handled, because acks arrive in order.
+// guard: cdc-partial-ack-resumes-before-transaction tests=^TestSource_CDC_RestartAfterPartialTransactionAck$
+func (c *cdc) processTransaction(rows []pendingRow, postGtids []*binlogdata.ShardGtid) error {
+	type change struct {
+		change *binlogdata.RowChange
+		fields []*query.Field
 	}
+
+	var changes []change
+	for _, row := range rows {
+		for _, rc := range row.event.RowEvent.RowChanges {
+			changes = append(changes, change{change: rc, fields: row.fields})
+		}
+	}
+
+	// Each row is decoded with the fields that were current when its event
+	// arrived; a FIELD event later in the transaction must not re-type it.
+	latestFields := c.fields
+	defer func() { c.fields = latestFields }()
+
+	preGtids := c.position.ShardGtids
+	txGtid := gtidsString(postGtids)
+	for i, ch := range changes {
+		c.position.ShardGtids = preGtids
+		if i == len(changes)-1 {
+			c.position.ShardGtids = postGtids
+		}
+
+		// guard: cdc-record-positions-unique tests=^TestCDC_EveryRecordHasADistinctPosition$
+		// tx_gtid and tx_row make the position of every record unique: the
+		// resume GTIDs of the records on either side of a transaction boundary,
+		// or of one row changed twice in a transaction, can be equal, and
+		// Conduit refuses two records with the same position
+		// (pipeline.duplicate_source_position). Resume ignores both.
+		c.position.TxGtid, c.position.TxRow = txGtid, i
+		c.fields = ch.fields
+
+		if err := c.processRowChange(ch.change); err != nil {
+			return err
+		}
+	}
+
+	// Only transactions with rows for this table get here (see listen): a
+	// VGTID without rows does not move the position.
+	c.position.ShardGtids = postGtids
+	c.position.TxGtid, c.position.TxRow = "", 0
+
+	return nil
+}
+
+// pendingRow is a ROW event waiting for the VGTID that closes its transaction,
+// with the fields that applied when it arrived.
+type pendingRow struct {
+	event  *binlogdata.VEvent
+	fields []*query.Field
+}
+
+// processRowChange makes the row of change trusted, constructs the resulting
+// slice containing all needed sqltypes.Values, transforms it to a opencdc.Record
+// and sends the record to the c.records channel.
+func (c *cdc) processRowChange(change *binlogdata.RowChange) error {
+	var (
+		valuesBefore []sqltypes.Value
+		valuesAfter  []sqltypes.Value
+		operation    = opencdc.OperationCreate
+	)
+
+	switch after, before := change.After, change.Before; {
+	case after != nil && before != nil:
+		operation = opencdc.OperationUpdate
+		valuesBefore = sqltypes.MakeRowTrusted(c.fields, before)
+		valuesAfter = sqltypes.MakeRowTrusted(c.fields, after)
+
+	case before != nil:
+		operation = opencdc.OperationDelete
+		valuesAfter = sqltypes.MakeRowTrusted(c.fields, before)
+
+	default:
+		valuesAfter = sqltypes.MakeRowTrusted(c.fields, after)
+	}
+
+	record, err := c.transformRowsToRecord(valuesBefore, valuesAfter, operation)
+	if err != nil {
+		return fmt.Errorf("transform rows to record: %w", err)
+	}
+
+	c.records <- record
 
 	return nil
 }
