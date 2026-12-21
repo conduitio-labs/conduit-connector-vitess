@@ -4,7 +4,7 @@ specification:
   summary: The Vitess source and destination plugin for Conduit, written in Go.
   description: |
     The Vitess connector is one of Conduit plugins. It provides both, a source and a destination Vitess connector.
-  version: v0.1.2
+  version: v0.2.0
   author: Meroxa, Inc.
   source:
     parameters:
