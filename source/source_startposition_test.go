@@ -17,6 +17,7 @@ package source
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,7 +31,7 @@ import (
 // ack, and is refused before anything is dialled, with snapshot on and off.
 // Through the SDK middleware too, which is how Conduit calls the source.
 //
-// guard: start-position-lost-fails-closed tests=^(TestSource_Open_RestartWithoutPositionFailsClosed|TestSource_RestartBeforeFirstAckFailsClosed)$
+// guard: start-position-lost-fails-closed tests=^(TestSource_Open_RestartWithoutPositionFailsClosed|TestSource_RestartBeforeFirstAckFailsClosed|TestSource_Open_FailedFirstStartIsRefusedWithAnAccurateMessage)$
 func TestSource_Open_RestartWithoutPositionFailsClosed(t *testing.T) {
 	t.Parallel()
 
@@ -90,7 +91,7 @@ func TestSource_Open_RestartWithoutPositionFailsClosed(t *testing.T) {
 // restart is refused with vitess.source.start_position_lost. With the snapshot
 // on, the restart is refused too (a second snapshot would not deliver deletes).
 //
-// guard: start-position-lost-fails-closed tests=^(TestSource_Open_RestartWithoutPositionFailsClosed|TestSource_RestartBeforeFirstAckFailsClosed)$
+// guard: start-position-lost-fails-closed tests=^(TestSource_Open_RestartWithoutPositionFailsClosed|TestSource_RestartBeforeFirstAckFailsClosed|TestSource_Open_FailedFirstStartIsRefusedWithAnAccurateMessage)$
 func TestSource_RestartBeforeFirstAckFailsClosed(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
 	for _, snapshot := range []string{"false", "true"} { //nolint:paralleltest // see above
 		t.Run("snapshot="+snapshot, func(t *testing.T) {
@@ -140,6 +141,69 @@ func TestSource_RestartBeforeFirstAckFailsClosed(t *testing.T) { //nolint:parall
 			}
 
 			is.Equal(iterator.CodeOf(err), iterator.CodeStartPositionLost)
+		})
+	}
+}
+
+// Invariant 3 (#186): a first start that fails (here an unreachable vtgate)
+// still counts as the connector's start for Conduit, which marks the connector
+// as started before the plugin's Open and keeps the mark when Open fails. The
+// next start, with the configuration fixed, gets no LifecycleOnCreated and no
+// position, and is refused. The message must not claim that an earlier run
+// read anything, and must name the remedy and the Conduit issue.
+//
+// guard: start-position-lost-fails-closed tests=^(TestSource_Open_RestartWithoutPositionFailsClosed|TestSource_RestartBeforeFirstAckFailsClosed|TestSource_Open_FailedFirstStartIsRefusedWithAnAccurateMessage)$
+func TestSource_Open_FailedFirstStartIsRefusedWithAnAccurateMessage(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	for _, snapshot := range []bool{false, true} { //nolint:paralleltest // see above
+		t.Run(fmt.Sprintf("snapshot=%v", snapshot), func(t *testing.T) {
+			is := is.New(t)
+
+			cfg := map[string]string{
+				ConfigAddress: "localhost:1", ConfigTable: "t", ConfigKeyspace: "test", ConfigOrderingColumn: "id",
+				ConfigSnapshot: fmt.Sprint(snapshot),
+			}
+
+			// First start: Conduit calls LifecycleOnCreated, then Open, which
+			// fails because nothing listens on the address.
+			ctx1, cancel1 := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel1()
+			first := NewSource()
+			is.NoErr(configureSource(ctx1, first, cfg))
+			is.NoErr(first.LifecycleOnCreated(ctx1, nil))
+			firstErr := first.Open(ctx1, nil)
+			is.True(firstErr != nil)
+			is.True(iterator.CodeOf(firstErr) != iterator.CodeStartPositionLost)
+
+			// Second start, configuration edited: Conduit calls
+			// LifecycleOnUpdated (not OnCreated) and Open with no position.
+			ctx2, cancel2 := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel2()
+			cfg[ConfigAddress] = "localhost:2"
+			second := NewSource()
+			is.NoErr(configureSource(ctx2, second, cfg))
+			is.NoErr(second.LifecycleOnUpdated(ctx2, nil, nil))
+			err := second.Open(ctx2, nil)
+
+			is.Equal(iterator.CodeOf(err), iterator.CodeStartPositionLost)
+			msg := err.Error()
+			for _, want := range []string{
+				"vitess.source.start_position_lost: ",
+				"the source has no saved position and this is not the connector's first start",
+				"cannot be proven delivered",
+				"when the first start failed",
+				"editing the configuration does not clear it",
+				`(config "snapshot")`,
+				"recreate the source connector under a new ID, or reset the pipeline's saved position",
+				"ConduitIO/conduit#3813",
+			} {
+				is.True(strings.Contains(msg, want)) // the message names the case, the remedy and the issue
+			}
+			is.True(!strings.Contains(msg, "began reading")) // nothing was read in this case
+			if snapshot {
+				is.True(strings.Contains(msg, "re-reads the table"))
+			} else {
+				is.True(strings.Contains(msg, "starts from the present"))
+			}
 		})
 	}
 }
