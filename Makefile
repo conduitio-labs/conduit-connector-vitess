@@ -21,7 +21,7 @@ test:
 			VITESS_ADDRESS=$(VITESS_ADDRESS) go test $(GOTEST_FLAGS) -run '$(GTID_TESTS)' ./source; ret=$$?; \
 		fi; \
 		if [ $$ret -eq 0 ]; then \
-			echo "plugin end-to-end test (#196): the built plugin over gRPC, against the vttestserver above"; \
+			echo "plugin end-to-end tests (#196): the built plugin source and destination over gRPC, against the vttestserver above"; \
 			VITESS_ADDRESS=$(VITESS_ADDRESS) go test $(GOTEST_FLAGS) ./test/e2e; ret=$$?; \
 		fi; \
 		docker compose -f test/docker-compose.yml down; \

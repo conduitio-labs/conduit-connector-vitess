@@ -28,11 +28,12 @@ import (
 )
 
 // init replaces the gRPC "proto" codec that Vitess registers process-wide,
-// which refuses the protocol's Read responses (#196). It runs after the inits
-// of every package this one imports, servenv's included; cmd/connector imports
-// only this package and the SDK, which this package also imports.
+// which refuses the protocol's source Read responses and destination Write
+// requests (#196). It runs after the inits of every package this one imports,
+// servenv's included; cmd/connector imports only this package and the SDK,
+// which this package also imports.
 //
-// guard: grpc-proto-codec-accepts-raw-message tests=^(TestConnector_ProtoCodecMarshalsReadResponses|TestPlugin_SourceDeliversRecordsOverGRPC)$
+// guard: grpc-proto-codec-accepts-raw-message tests=^(TestMain_ProtoCodecIsReplaced|TestConnector_ProtoCodecMarshalsReadResponses|TestConnector_ProtoCodecUnmarshalsWriteRequests|TestPlugin_SourceDeliversRecordsOverGRPC|TestPlugin_DestinationWritesRecordsOverGRPC)$
 func init() { //nolint:gochecknoinits // must run after the inits of servenv and every other dependency
 	grpccodec.Register()
 }

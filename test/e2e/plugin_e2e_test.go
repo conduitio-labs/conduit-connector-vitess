@@ -25,6 +25,7 @@ package e2e
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
@@ -77,45 +78,18 @@ func TestPlugin_SourceDeliversRecordsOverGRPC(t *testing.T) { //nolint:parallelt
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
 	defer cancel()
 
-	dir := t.TempDir()
-	plugin := goBuild(ctx, t, dir, "conduit-connector-vitess", "../../cmd/connector")
-	vtexec := goBuild(ctx, t, dir, "vtexec", "./vtexec")
-
-	table := "e2e_" + strconv.FormatInt(time.Now().UnixNano(), 36)
-	target := keyspace + "@primary"
-	runCmd(ctx, t, vtexec, address, target,
-		"create table "+table+" (id bigint not null, name varchar(32), primary key (id))",
-		"insert into "+table+" (id, name) values (1, 'a'), (2, 'b'), (3, 'c')",
+	env := setUp(ctx, t, address)
+	table := env.newTable(ctx, t,
+		"insert into %s (id, name) values (1, 'a'), (2, 'b'), (3, 'c')",
 	)
-	t.Cleanup(func() {
-		cctx, ccancel := context.WithTimeout(context.Background(), time.Minute)
-		defer ccancel()
-		_ = exec.CommandContext(cctx, vtexec, address, target, "drop table if exists "+table).Run() //nolint:gosec // test-built helper and a test-generated table name
-	})
-
-	logger := nilSafeLogger{hclog.New(&hclog.LoggerOptions{Name: "plugin", Output: testWriter{t}, Level: hclog.Warn})}
-	pc, err := client.New(logger, plugin,
-		client.WithEnvVar(pconnector.EnvConduitConnectorID, "e2e:"+table),
-		client.WithEnvVar(pconnector.EnvConduitConnectorLogLevel, "warn"),
-		client.WithEnvVar(pconnutils.EnvConduitConnectorToken, "e2e-token"),
-		// The schema service is not used: schema extraction is off below.
-		// gRPC dials lazily, so an address nobody listens on is fine.
-		client.WithEnvVar(pconnutils.EnvConduitConnectorUtilitiesGRPCTarget, "127.0.0.1:1"),
-	)
-	is.NoErr(err)
-	defer pc.Kill()
-
-	rpc, err := pc.Client()
-	is.NoErr(err)
-	raw, err := rpc.Dispense("source")
-	is.NoErr(err)
+	raw := env.dispense(t, "source", table)
 	src, ok := raw.(interface {
 		pconnector.SourcePlugin
 		NewStream() pconnector.SourceRunStream
 	})
 	is.True(ok) // the protocol client's source plugin
 
-	_, err = src.Configure(ctx, pconnector.SourceConfigureRequest{Config: config.Config{
+	_, err := src.Configure(ctx, pconnector.SourceConfigureRequest{Config: config.Config{
 		"address":                            address,
 		"keyspace":                           keyspace,
 		"table":                              table,
@@ -171,7 +145,7 @@ func TestPlugin_SourceDeliversRecordsOverGRPC(t *testing.T) { //nolint:parallelt
 	// codec. If the snapshot has not finished, row 4 can also arrive as a
 	// snapshot record first; the change stream, which starts from the GTID
 	// captured before the snapshot, delivers the create either way.
-	runCmd(ctx, t, vtexec, address, target, "insert into "+table+" (id, name) values (4, 'd')")
+	env.exec(ctx, t, "insert into "+table+" (id, name) values (4, 'd')")
 	receive(func() bool { return got["4"] == opencdc.OperationCreate })
 
 	is.NoErr(stream.Client().Send(pconnector.SourceRunRequest{AckPositions: positions}))
@@ -182,6 +156,155 @@ func TestPlugin_SourceDeliversRecordsOverGRPC(t *testing.T) { //nolint:parallelt
 	is.NoErr(err) // the plugin shuts down cleanly after the stream ends
 }
 
+// TestPlugin_DestinationWritesRecordsOverGRPC builds cmd/connector, starts it
+// as a plugin with the protocol's client, writes three records through the
+// destination and reads the rows back from vtgate. Before the fix for #196 the
+// plugin's destination could not decode the first batch Conduit sent
+// ("message is *fromproto.RecordsReceiver, must satisfy the vtprotoMessage
+// interface") and no row was written.
+func TestPlugin_DestinationWritesRecordsOverGRPC(t *testing.T) { //nolint:paralleltest // one vttestserver
+	address := os.Getenv("VITESS_ADDRESS")
+	if address == "" {
+		t.Skip("VITESS_ADDRESS env var must be set")
+	}
+	is := is.New(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Minute)
+	defer cancel()
+
+	env := setUp(ctx, t, address)
+	table := env.newTable(ctx, t)
+	raw := env.dispense(t, "destination", table)
+	dst, ok := raw.(interface {
+		pconnector.DestinationPlugin
+		NewStream() pconnector.DestinationRunStream
+	})
+	is.True(ok) // the protocol client's destination plugin
+
+	_, err := dst.Configure(ctx, pconnector.DestinationConfigureRequest{Config: config.Config{
+		"address":                            address,
+		"keyspace":                           keyspace,
+		"table":                              table,
+		"tabletType":                         "primary",
+		"keyColumn":                          "id",
+		"sdk.schema.extract.key.enabled":     "false",
+		"sdk.schema.extract.payload.enabled": "false",
+	}})
+	is.NoErr(err)
+	_, err = dst.LifecycleOnCreated(ctx, pconnector.DestinationLifecycleOnCreatedRequest{})
+	is.NoErr(err)
+	_, err = dst.Open(ctx, pconnector.DestinationOpenRequest{})
+	is.NoErr(err)
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	stream := dst.NewStream()
+	is.NoErr(dst.Run(runCtx, stream))
+
+	var records []opencdc.Record
+	for i, name := range []string{"a", "b", "c"} {
+		id := int64(i + 1)
+		records = append(records, opencdc.Record{
+			Position:  opencdc.Position("p" + strconv.FormatInt(id, 10)),
+			Operation: opencdc.OperationCreate,
+			Key:       opencdc.StructuredData{"id": id},
+			Payload:   opencdc.Change{After: opencdc.StructuredData{"id": id, "name": name}},
+		})
+	}
+	is.NoErr(stream.Client().Send(pconnector.DestinationRunRequest{Records: records}))
+
+	acked := map[string]bool{}
+	for len(acked) < len(records) {
+		resp, err := stream.Client().Recv()
+		if err != nil {
+			t.Fatalf("receive acks over gRPC (have %v): %v", acked, err)
+		}
+		for _, ack := range resp.Acks {
+			if ack.Error != "" {
+				t.Fatalf("record %s nacked: %s", ack.Position, ack.Error)
+			}
+			acked[string(ack.Position)] = true
+		}
+	}
+
+	rows := env.exec(ctx, t, "select id, name from "+table+" order by id")
+	is.Equal(rows, "1\ta\n2\tb\n3\tc\n") // every acked record is in the table
+
+	_, err = dst.Stop(ctx, pconnector.DestinationStopRequest{LastPosition: records[len(records)-1].Position})
+	is.NoErr(err)
+	runCancel()
+	_, err = dst.Teardown(ctx, pconnector.DestinationTeardownRequest{})
+	is.NoErr(err)
+}
+
+// env is a built plugin and vtexec helper against one vttestserver.
+type env struct {
+	address, target, plugin, vtexec string
+}
+
+func setUp(ctx context.Context, t *testing.T, address string) env {
+	t.Helper()
+	dir := t.TempDir()
+
+	return env{
+		address: address,
+		target:  keyspace + "@primary",
+		plugin:  goBuild(ctx, t, dir, "conduit-connector-vitess", "../../cmd/connector"),
+		vtexec:  goBuild(ctx, t, dir, "vtexec", "./vtexec"),
+	}
+}
+
+// newTable creates a table no earlier run used, runs the given statements on
+// it (%s is the table name), and drops it when the test ends.
+func (e env) newTable(ctx context.Context, t *testing.T, stmts ...string) string {
+	t.Helper()
+	table := "e2e_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	all := []string{"create table " + table + " (id bigint not null, name varchar(32), primary key (id))"}
+	for _, stmt := range stmts {
+		all = append(all, fmt.Sprintf(stmt, table))
+	}
+	e.exec(ctx, t, all...)
+	t.Cleanup(func() { //nolint:contextcheck // cleanup runs after the test context is cancelled
+		cctx, ccancel := context.WithTimeout(context.Background(), time.Minute)
+		defer ccancel()
+		_ = exec.CommandContext(cctx, e.vtexec, e.address, e.target, "drop table if exists "+table).Run() //nolint:gosec // test-built helper and a test-generated table name
+	})
+
+	return table
+}
+
+// exec runs statements through vtexec and returns the rows it printed.
+func (e env) exec(ctx context.Context, t *testing.T, stmts ...string) string {
+	t.Helper()
+
+	return runCmd(ctx, t, e.vtexec, append([]string{e.address, e.target}, stmts...)...)
+}
+
+// dispense starts the plugin as Conduit does and returns the protocol
+// client's plugin of the given kind ("source" or "destination").
+func (e env) dispense(t *testing.T, kind, table string) any {
+	t.Helper()
+	is := is.New(t)
+
+	logger := nilSafeLogger{hclog.New(&hclog.LoggerOptions{Name: "plugin", Output: testWriter{t}, Level: hclog.Warn})}
+	pc, err := client.New(logger, e.plugin,
+		client.WithEnvVar(pconnector.EnvConduitConnectorID, "e2e:"+kind+":"+table),
+		client.WithEnvVar(pconnector.EnvConduitConnectorLogLevel, "warn"),
+		client.WithEnvVar(pconnutils.EnvConduitConnectorToken, "e2e-token"),
+		// The schema service is not used: schema extraction is off in the
+		// tests. gRPC dials lazily, so an address nobody listens on is fine.
+		client.WithEnvVar(pconnutils.EnvConduitConnectorUtilitiesGRPCTarget, "127.0.0.1:1"),
+	)
+	is.NoErr(err)
+	t.Cleanup(pc.Kill)
+
+	rpc, err := pc.Client()
+	is.NoErr(err)
+	raw, err := rpc.Dispense(kind)
+	is.NoErr(err)
+
+	return raw
+}
+
 func goBuild(ctx context.Context, t *testing.T, dir, name, pkg string) string {
 	t.Helper()
 	out := filepath.Join(dir, name)
@@ -190,12 +313,17 @@ func goBuild(ctx context.Context, t *testing.T, dir, name, pkg string) string {
 	return out
 }
 
-func runCmd(ctx context.Context, t *testing.T, name string, args ...string) {
+func runCmd(ctx context.Context, t *testing.T, name string, args ...string) string {
 	t.Helper()
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // go and test-built binaries with test-generated arguments
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("%s: %v\n%s", name, err, out)
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("%s: %v\n%s", name, err, stderr.String())
 	}
+
+	return string(out)
 }
 
 func toString(v any) string {

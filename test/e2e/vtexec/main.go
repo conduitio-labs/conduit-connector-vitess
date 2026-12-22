@@ -19,7 +19,8 @@
 //
 // Usage: vtexec ADDRESS KEYSPACE@TABLET_TYPE STATEMENT...
 //
-// Each statement is retried for up to 90 s while vtgate answers
+// The rows a statement returns are printed to stdout, one per line, values
+// separated by tabs. Each statement is retried for up to 90 s while vtgate answers
 // FAILED_PRECONDITION (the vschema of a table that was just created is still
 // loading).
 package main
@@ -31,6 +32,7 @@ import (
 	"strings"
 	"time"
 
+	"vitess.io/vitess/go/sqltypes"
 	"vitess.io/vitess/go/vt/proto/query"
 	_ "vitess.io/vitess/go/vt/vtgate/grpcvtgateconn" // registers the "grpc" dialer
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
@@ -59,14 +61,24 @@ func run(address, target string, stmts []string) error {
 
 	session := conn.Session(target, &query.ExecuteOptions{IncludedFields: query.ExecuteOptions_ALL})
 	for _, stmt := range stmts {
-		var lastErr error
+		var (
+			res     *sqltypes.Result
+			lastErr error
+		)
 		for deadline := time.Now().Add(90 * time.Second); time.Now().Before(deadline); time.Sleep(500 * time.Millisecond) {
-			if _, lastErr = session.Execute(ctx, stmt, nil); lastErr == nil || !strings.Contains(lastErr.Error(), "FAILED_PRECONDITION") {
+			if res, lastErr = session.Execute(ctx, stmt, nil); lastErr == nil || !strings.Contains(lastErr.Error(), "FAILED_PRECONDITION") {
 				break
 			}
 		}
 		if lastErr != nil {
 			return fmt.Errorf("execute %q: %w", stmt, lastErr)
+		}
+		for _, row := range res.Rows {
+			vals := make([]string, len(row))
+			for i, v := range row {
+				vals[i] = v.ToString()
+			}
+			fmt.Println(strings.Join(vals, "\t"))
 		}
 	}
 
