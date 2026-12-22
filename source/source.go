@@ -162,9 +162,9 @@ func startPositionLostError(snapshot bool) error {
 			"editing the configuration does not clear it",
 		Fix: "reset the source deliberately: with the pipeline stopped, delete the source connector and create it " +
 			"again (API: DELETE /v1/connectors/{id}, then POST /v1/connectors with the same type, plugin, pipeline " +
-			"and settings; in a pipeline config file: give the source connector a new id and apply with " +
-			"--allow-position-reset), then start the pipeline. Conduit has no operation that clears only the " +
-			"position. After the recreate " + reset + ". " +
+			"and settings; in a pipeline config file: give the source connector a new id and apply the file, no " +
+			"--allow-position-reset needed since there is no stored position), then start the pipeline. Conduit has " +
+			"no operation that clears only the position. After the recreate " + reset + ". " +
 			"See \"Restart before the first acknowledgement\" in the README and #195",
 	}
 }

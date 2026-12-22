@@ -124,8 +124,9 @@ start cannot be proven delivered.
 The source cannot tell a lost start point from two harmless cases, and refuses them too:
 
 - **The first start failed.** Conduit marks the connector as started before the source opens, and keeps the mark when
-  the open fails (a wrong `address`, `table` or credentials, vtgate unreachable). The next start is refused, although
-  nothing was read. Editing the configuration does not clear it: a changed configuration is an update, not a creation.
+  the first run fails before any record is acknowledged: the open fails (a wrong `address` or credentials, vtgate
+  unreachable), or the open succeeds and the first read fails (a `table` that does not exist). The next start is
+  refused, although nothing was delivered. Editing the configuration does not clear it: a changed configuration is an update, not a creation.
 - **No record was acknowledged yet.** A pipeline restarted before its table had any change (or before the destination
   acknowledged one) has no saved position and is refused, although nothing was missed.
 
@@ -136,15 +137,16 @@ The Conduit fix for ConduitIO/conduit#3813 (below) does not remove them.
 To continue, delete the source connector and create it again; Conduit has no operation that clears only a position. A
 new connector has no position and Conduit calls its `LifecycleOnCreated`, so it opens as a first start:
 
-- **Pipeline managed through the API:** stop the pipeline (`conduit pipelines stop <pipeline-id>`), delete the
-  connector (`DELETE /v1/connectors/{id}`), create it again (`POST /v1/connectors` with the same `type`, `plugin`,
+- **Pipeline managed through the API:** stop the pipeline (`conduit pipelines stop <pipeline-id>`; skip this if it is
+  already stopped, which it often is after the refusal, and the command then fails with `pipeline not running`), delete
+  the connector (`DELETE /v1/connectors/{id}`), create it again (`POST /v1/connectors` with the same `type`, `plugin`,
   `pipeline_id` and `config`; Conduit assigns a new ID), and start the pipeline (`conduit pipelines start
   <pipeline-id>`). Deleting the whole pipeline (`DELETE /v1/pipelines/{id}`) needs its connectors deleted first, so it
   comes to the same thing.
-- **Pipeline from a pipeline config file:** give the source connector a new `id` in the file, then apply it with
-  `conduit pipelines apply <file> --allow-position-reset`, or restart Conduit once with
-  `--pipelines.allow-position-reset=<pipeline-id>`. Conduit refuses a change that drops a source position without that
-  flag (`provisioning.position_reset_refused`). Keeping the same `id` keeps the connector and is refused again.
+- **Pipeline from a pipeline config file:** give the source connector a new `id` in the file and apply it (restart
+  Conduit, or `conduit pipelines apply <file>`). No `--allow-position-reset` is needed: that flag guards dropping a
+  *stored* position, and a source refused with `start_position_lost` has none. Keeping the same `id` keeps the connector
+  and is refused again.
 
 What the recreated source recovers depends on `snapshot`:
 

@@ -195,7 +195,7 @@ func TestSource_Open_FailedFirstStartIsRefusedWithAnAccurateMessage(t *testing.T
 				`(config "snapshot")`,
 				"delete the source connector and create it again",
 				"DELETE /v1/connectors/{id}",
-				"--allow-position-reset",
+				"give the source connector a new id and apply the file",
 				"Conduit has no operation that clears only the position",
 				"#195",
 			} {
