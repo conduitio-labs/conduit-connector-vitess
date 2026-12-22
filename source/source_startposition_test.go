@@ -193,12 +193,17 @@ func TestSource_Open_FailedFirstStartIsRefusedWithAnAccurateMessage(t *testing.T
 				"when the first start failed",
 				"editing the configuration does not clear it",
 				`(config "snapshot")`,
-				"recreate the source connector under a new ID, or reset the pipeline's saved position",
-				"ConduitIO/conduit#3813",
+				"delete the source connector and create it again",
+				"DELETE /v1/connectors/{id}",
+				"give the source connector a new id and apply the file",
+				"Conduit has no operation that clears only the position",
+				"#195",
 			} {
 				is.True(strings.Contains(msg, want)) // the message names the case, the remedy and the issue
 			}
-			is.True(!strings.Contains(msg, "began reading")) // nothing was read in this case
+			is.True(!strings.Contains(msg, "began reading"))                       // nothing was read in this case
+			is.True(!strings.Contains(msg, "reset the pipeline's saved position")) // not a Conduit operation
+			is.True(!strings.Contains(msg, "conduit#3813"))                        // its fix does not remove these refusals
 			if snapshot {
 				is.True(strings.Contains(msg, "re-reads the table"))
 			} else {

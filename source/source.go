@@ -84,7 +84,11 @@ func (s *Source) LifecycleOnCreated(context.Context, config.Config) error {
 // starting again from the present would skip every change since then with
 // snapshot off, and every delete since then with snapshot on (#186). The
 // source cannot tell that case from a failed first start or a restart before
-// any change, so it refuses all three (see startPositionLostError).
+// any change, so it refuses all three (see startPositionLostError). The two
+// false refusals stay until the source has a durable start point that
+// survives a restart before the first ack (#195); ConduitIO/conduit#3813 is a
+// different gap (a crash window in which OnCreated fires twice) and does not
+// remove them.
 func (s *Source) Open(ctx context.Context, sdkPosition opencdc.Position) (err error) {
 	// Invariant 3: a restart before the first ack never starts from the
 	// present. Fail closed; the operator resets deliberately.
@@ -156,9 +160,12 @@ func startPositionLostError(snapshot bool) error {
 			"This also happens when the first start failed (for example on a bad configuration or an unreachable vtgate) " +
 			"or when no record was acknowledged before the restart (a table with no changes yet); " +
 			"editing the configuration does not clear it",
-		Fix: "reset the source deliberately: recreate the source connector under a new ID, or reset the pipeline's " +
-			"saved position, then start the pipeline. After the reset " + reset + ". " +
-			"See \"Restart before the first acknowledgement\" in the README and ConduitIO/conduit#3813",
+		Fix: "reset the source deliberately: with the pipeline stopped, delete the source connector and create it " +
+			"again (API: DELETE /v1/connectors/{id}, then POST /v1/connectors with the same type, plugin, pipeline " +
+			"and settings; in a pipeline config file: give the source connector a new id and apply the file, no " +
+			"--allow-position-reset needed since there is no stored position), then start the pipeline. Conduit has " +
+			"no operation that clears only the position. After the recreate " + reset + ". " +
+			"See \"Restart before the first acknowledgement\" in the README and #195",
 	}
 }
 

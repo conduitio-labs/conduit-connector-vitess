@@ -68,9 +68,10 @@ const (
 	// was lost, because the source cannot tell them apart from a lost start
 	// point: a first start whose Open failed (Conduit marks the connector as
 	// started before Open and keeps the mark), and a restart before any record
-	// was acknowledged (for example a table with no change yet). The crash
-	// window in which Conduit calls LifecycleOnCreated twice is
-	// ConduitIO/conduit#3813.
+	// was acknowledged (for example a table with no change yet). Those two
+	// refusals stay until the source has a durable start point (#195). The
+	// crash window in which Conduit calls LifecycleOnCreated twice is a
+	// different gap, ConduitIO/conduit#3813, and its fix does not remove them.
 	CodeStartPositionLost = "vitess.source.start_position_lost"
 )
 

@@ -90,12 +90,14 @@ Upgrading from v0.1.x:
   [Resetting a position](#resetting-a-position). Refs #176. This case comes from reading the vtgate source; it could not
   be reproduced on vttestserver, where one mysqld serves every shard.
 - **The source reads ahead by default.** v0.1.x was built on connector SDK v0.12.0, whose source middleware set
-  `sdk.batch.size` to `0` when it was unset (passthrough: one `Read` per record). v0.2.0 is built on SDK v0.18.4, where the
+  `sdk.batch.size` to `0` when it was unset (passthrough: one `Read` per record). v0.2.x is built on SDK v0.18, where the
   default is `100`: the SDK reads up to 100 records ahead of Conduit. Records read ahead but not yet handed to Conduit are
   dropped when the source stops and read again after a restart, because they were never acknowledged. To read one record
-  at a time as before, set `sdk.batch.size: "0"` and `sdk.batch.delay: "0"` on the source. In that mode a `Read` that
-  ignores context cancellation can still overlap `Teardown`
-  ([conduit-connector-sdk#453](https://github.com/ConduitIO/conduit-connector-sdk/issues/453)).
+  at a time as before, set `sdk.batch.size: "0"` and `sdk.batch.delay: "0"` on the source. From v0.2.1 (SDK v0.18.5) the
+  connector's `Teardown` never runs beside a live `Read` in that mode either: the SDK cancels the read, waits up to 30
+  seconds, and fails the teardown with `sdk.source.reader_not_stopped` if it is still running
+  ([conduit-connector-sdk#453](https://github.com/ConduitIO/conduit-connector-sdk/issues/453)). v0.2.0 (SDK v0.18.4) could
+  call `Teardown` beside a `Read` that ignored context cancellation.
 
 ### Transactions and restarts
 
@@ -122,21 +124,45 @@ start cannot be proven delivered.
 The source cannot tell a lost start point from two harmless cases, and refuses them too:
 
 - **The first start failed.** Conduit marks the connector as started before the source opens, and keeps the mark when
-  the open fails (a wrong `address`, `table` or credentials, vtgate unreachable). The next start is refused, although
-  nothing was read. Editing the configuration does not clear it: a changed configuration is an update, not a creation.
+  the first run fails before any record is acknowledged: the open fails (a wrong `address` or credentials, vtgate
+  unreachable), or the open succeeds and the first read fails (a `table` that does not exist). The next start is
+  refused, although nothing was delivered. Editing the configuration does not clear it: a changed configuration is an update, not a creation.
 - **No record was acknowledged yet.** A pipeline restarted before its table had any change (or before the destination
   acknowledged one) has no saved position and is refused, although nothing was missed.
 
-To continue, reset the source deliberately: recreate the source connector under a new ID (Conduit then calls
-`LifecycleOnCreated` again), or reset the pipeline's saved position, and start the pipeline. With the snapshot on (the
-default) the source then re-reads the table, which recovers inserts and updates but not rows deleted upstream in the
-meantime; with `snapshot: false` it starts from the present, and changes made before the reset are not delivered. See
-[Resetting a position](#resetting-a-position).
+Both false refusals stay until the source has a durable start point that survives a restart before the first
+acknowledgement; that is an open follow-up, [#195](https://github.com/conduitio-labs/conduit-connector-vitess/issues/195).
+The Conduit fix for ConduitIO/conduit#3813 (below) does not remove them.
+
+To continue, delete the source connector and create it again; Conduit has no operation that clears only a position. A
+new connector has no position and Conduit calls its `LifecycleOnCreated`, so it opens as a first start:
+
+- **Pipeline managed through the API:** stop the pipeline (`conduit pipelines stop <pipeline-id>`; skip this if it is
+  already stopped, which it often is after the refusal, and the command then fails with `pipeline not running`), delete
+  the connector (`DELETE /v1/connectors/{id}`), create it again (`POST /v1/connectors` with the same `type`, `plugin`,
+  `pipeline_id` and `config`; Conduit assigns a new ID), and start the pipeline (`conduit pipelines start
+  <pipeline-id>`). Deleting the whole pipeline (`DELETE /v1/pipelines/{id}`) needs its connectors deleted first, so it
+  comes to the same thing.
+- **Pipeline from a pipeline config file:** give the source connector a new `id` in the file and apply it (restart
+  Conduit, or `conduit pipelines apply <file>`). No `--allow-position-reset` is needed: that flag guards dropping a
+  *stored* position, and a source refused with `start_position_lost` has none. Keeping the same `id` keeps the connector
+  and is refused again.
+
+What the recreated source recovers depends on `snapshot`:
+
+- **Snapshot on (the default):** it re-reads the table, so rows inserted or updated since the first start arrive (rows
+  already at the destination arrive again and are upserted by key). Rows deleted upstream in the meantime stay at the
+  destination, because no delete is delivered for them.
+- **`snapshot: false`:** it starts from the GTID set the primary has executed when it opens. Inserts, updates and deletes
+  made before that point are not delivered.
+
+See also [Resetting a position](#resetting-a-position).
 
 Not closed by the connector: Conduit stores that the connector has started within about a second of the first start (its
 persister delay), so a Conduit crash inside that window makes the next start look like a first start again, and a
 change-capture-only source starts from the present. The fix belongs in Conduit and is tracked in
-[ConduitIO/conduit#3813](https://github.com/ConduitIO/conduit/issues/3813).
+[ConduitIO/conduit#3813](https://github.com/ConduitIO/conduit/issues/3813) (fix ConduitIO/conduit#3814). It closes only
+this window.
 
 Upgrading from v0.2.0: a pipeline that ran on v0.2.0 and never acknowledged a record restarts with no position and is
 refused; v0.2.0 would have started again from the present. Reset it deliberately. A pipeline with a saved position is not
@@ -152,7 +178,9 @@ without `current` are read unchanged.
 #### Resetting a position
 
 To reset, stop the pipeline, delete and recreate the source connector so it has no saved position, and start the
-pipeline. What the source then does depends on the snapshot setting:
+pipeline. Conduit has no operation that clears only a position; the API and pipeline-config-file steps are under
+[Restart before the first acknowledgement](#restart-before-the-first-acknowledgement). What the source then does depends
+on the snapshot setting:
 
 - **Snapshot on (the default): inserts and updates made while the pipeline was stopped are recovered; deletes made in
   that window are not delivered.** With no saved position the source captures the executed GTID set, snapshots the
