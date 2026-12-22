@@ -401,13 +401,10 @@ func (c *Combined) closeConn() error {
 // column is checked only when a snapshot will run: change capture does not
 // page by it.
 func (c *Combined) checkKeys(ctx context.Context, snapshotRuns bool) (string, error) {
-	target := strings.Join([]string{c.keyspace, c.tabletType}, "@")
-	session := c.conn.Session(target, &query.ExecuteOptions{IncludedFields: query.ExecuteOptions_ALL})
-
 	// Invariant 6: a table whose key uniqueness cannot be read is refused,
 	// never assumed unique.
 	// guard: key-uniqueness-unknown-fails-closed tests=^TestSource_KeyUniquenessUnknownFailsClosed$
-	table, err := keycheck.Load(ctx, sessionQuery(session), c.keyspace, c.table)
+	table, err := keycheck.Load(ctx, sessionQuery(c.conn), c.keyspace, c.table)
 	if err != nil {
 		return "", &CodedError{
 			Code: CodeKeyUniquenessUnknown,
@@ -492,9 +489,10 @@ func (c *Combined) recheckKeys(paging bool) func(context.Context) error {
 	}
 }
 
-// sessionQuery runs statements on a vtgate session for keycheck.
-func sessionQuery(session *vtgateconn.VTGateSession) keycheck.Query {
-	return func(ctx context.Context, stmt string) ([][]string, error) {
+// sessionQuery runs keycheck statements on conn, one session per target.
+func sessionQuery(conn *vtgateconn.VTGateConn) keycheck.Query {
+	return func(ctx context.Context, target, stmt string) ([][]string, error) {
+		session := conn.Session(target, &query.ExecuteOptions{IncludedFields: query.ExecuteOptions_ALL})
 		res, err := session.Execute(ctx, stmt, nil)
 		if err != nil {
 			return nil, err //nolint:wrapcheck // keycheck wraps it with what it was reading

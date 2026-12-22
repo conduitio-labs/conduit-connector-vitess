@@ -24,8 +24,10 @@ import (
 	"github.com/conduitio/conduit-commons/opencdc"
 	sdk "github.com/conduitio/conduit-connector-sdk"
 	"github.com/doug-martin/goqu/v9"
+	"github.com/doug-martin/goqu/v9/exp"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/columntypes"
+	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
 
 	// we need the import to work with the mysql dialect.
 	_ "github.com/doug-martin/goqu/v9/dialect/mysql"
@@ -146,14 +148,94 @@ func (w *Writer) upsert(ctx context.Context, record opencdc.Record) error {
 		return fmt.Errorf("build upsert query: %w", err)
 	}
 
-	_, err = w.db.ExecContext(ctx, query)
-	if err != nil {
-		w.forget(tableName, keyColumn)
+	keyValue, byKey := payload[keyColumn]
+	if !byKey {
+		// No key: a plain insert, which cannot duplicate a key.
+		if _, err := w.db.ExecContext(ctx, query); err != nil {
+			return fmt.Errorf("exec insert: %w", err)
+		}
 
-		return fmt.Errorf("exec upsert: %w", err)
+		return nil
+	}
+
+	return w.inTx(ctx, tableName, keyColumn, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, query); err != nil {
+			return fmt.Errorf("exec upsert: %w", err)
+		}
+
+		// Invariant 6: INSERT ... ON DUPLICATE KEY UPDATE updates the row
+		// only while the key column has a unique index. If the index was
+		// dropped since it was checked, the statement adds a second row with
+		// the key instead. Count the rows with the key, with a locking read
+		// in the same transaction, and roll back if there is more than one,
+		// so no duplicate is ever committed, whatever the index state.
+		// guard: destination-upsert-verifies-one-row tests=^TestDestination_UniqueIndexDroppedMidRunKeepsOneRow$
+		n, err := w.countKey(ctx, tx, tableName, keyColumn, keyValue)
+		if err != nil {
+			return err
+		}
+		if n > 1 {
+			return duplicateRowsError(tableName, keyColumn, keyValue, n, "upsert")
+		}
+
+		return nil
+	})
+}
+
+// inTx runs fn in a transaction and commits it, or rolls it back if fn or
+// the commit fails. A failure also makes the key checker read the table's
+// keys again before the next write: a schema change is one cause.
+func (w *Writer) inTx(ctx context.Context, table, keyColumn string, fn func(*sql.Tx) error) error {
+	tx, err := w.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	if err := fn(tx); err != nil {
+		_ = tx.Rollback()
+		w.forget(table, keyColumn)
+
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		w.forget(table, keyColumn)
+
+		return fmt.Errorf("commit: %w", err)
 	}
 
 	return nil
+}
+
+// countKey counts, with a locking read, the rows of table whose keyColumn is
+// keyValue.
+func (w *Writer) countKey(ctx context.Context, tx *sql.Tx, table, keyColumn string, keyValue any) (int, error) {
+	query, _, err := goqu.Dialect("mysql").From(table).
+		Select(goqu.COUNT(goqu.Star())).
+		Where(goqu.Ex{keyColumn: keyValue}).
+		ForUpdate(exp.Wait).
+		ToSQL()
+	if err != nil {
+		return 0, fmt.Errorf("construct count query: %w", err)
+	}
+	var n int
+	if err := tx.QueryRowContext(ctx, query).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count rows by key: %w", err)
+	}
+
+	return n, nil
+}
+
+// CodeDuplicateKeyRows is returned when a write would leave, or found, more
+// than one row with the record's key; the write is rolled back.
+const CodeDuplicateKeyRows = "vitess.destination.duplicate_key_rows"
+
+func duplicateRowsError(table, keyColumn string, keyValue any, n int, op string) error {
+	return &iterator.CodedError{
+		Code: CodeDuplicateKeyRows,
+		Path: "keyColumn",
+		Message: fmt.Sprintf("the %s of table %s by %s = %v found %d rows with that key, so the column does not "+
+			"identify one row (was its unique index dropped?); the %s was rolled back", op, table, keyColumn, keyValue, n, op),
+		Fix: "restore the UNIQUE index on the key column, remove the duplicate rows, and restart the pipeline",
+	}
 }
 
 // delete deletes records by a key. First it looks in the opencdc.Record.Key,
@@ -190,14 +272,25 @@ func (w *Writer) delete(ctx context.Context, record opencdc.Record) error {
 		return fmt.Errorf("build delete query: %w", err)
 	}
 
-	_, err = w.db.ExecContext(ctx, query)
-	if err != nil {
-		w.forget(tableName, keyColumn)
+	return w.inTx(ctx, tableName, keyColumn, func(tx *sql.Tx) error {
+		res, err := tx.ExecContext(ctx, query)
+		if err != nil {
+			return fmt.Errorf("exec delete: %w", err)
+		}
 
-		return fmt.Errorf("exec delete: %w", err)
-	}
+		// Invariant 6: a delete by key removes one row. More than one means
+		// the column no longer identifies one row; roll back.
+		// guard: destination-delete-verifies-one-row tests=^TestDestination_UniqueIndexDroppedMidRunKeepsOneRow$
+		n, err := res.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("rows deleted: %w", err)
+		}
+		if n > 1 {
+			return duplicateRowsError(tableName, keyColumn, keyValue, int(n), "delete")
+		}
 
-	return nil
+		return nil
+	})
 }
 
 // buildUpsertQuery generates an SQL INSERT ON DUPLICATE KEY UPDATE statement query,

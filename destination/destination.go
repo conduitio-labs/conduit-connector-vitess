@@ -16,6 +16,8 @@ package destination
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -45,6 +47,7 @@ type Destination struct {
 
 	writer Writer
 	config Config
+	keys   *keyChecker
 	// keyCheckTTL, if set, replaces keyCheckTTL (tests only).
 	keyCheckTTL time.Duration
 }
@@ -94,12 +97,19 @@ func (d *Destination) Open(ctx context.Context) error {
 		return fmt.Errorf("ping vtgate: %w", err)
 	}
 
-	keys := newKeyChecker(db, d.config.Keyspace)
+	keys := newKeyChecker(func(target string) (*sql.DB, error) {
+		c := configuration
+		c.Target = target
+
+		return vitessdriver.OpenWithConfiguration(c) //nolint:wrapcheck // keycheck wraps it
+	}, d.config.Keyspace)
+	d.keys = keys
 	if d.keyCheckTTL > 0 {
 		keys.ttl = d.keyCheckTTL
 	}
 	if err := keys.check(ctx, d.config.Table, d.config.KeyColumn); err != nil {
 		_ = db.Close()
+		_ = keys.close()
 
 		return err
 	}
@@ -131,9 +141,13 @@ func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int,
 
 // Teardown gracefully closes connections.
 func (d *Destination) Teardown(context.Context) error {
+	var errs []error
 	if d.writer != nil {
-		return d.writer.Close()
+		errs = append(errs, d.writer.Close())
+	}
+	if d.keys != nil {
+		errs = append(errs, d.keys.close())
 	}
 
-	return nil
+	return errors.Join(errs...)
 }

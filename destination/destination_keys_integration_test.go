@@ -19,9 +19,11 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/conduitio-labs/conduit-connector-vitess/destination/writer"
 	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/matryer/is"
@@ -170,5 +172,124 @@ func TestDestination_UniqueIndexDroppedAfterOpenFailsClosed(t *testing.T) { //no
 	t.Logf("write after drop: %v", err)
 	is.Equal(iterator.CodeOf(err), CodeKeyColumnNotUnique)
 	err = write(2, opencdc.OperationCreate)
+	is.Equal(iterator.CodeOf(err), CodeKeyColumnNotUnique)
+}
+
+// countRows returns the number of rows of table where col = v.
+func countRows(ctx context.Context, t *testing.T, cfg map[string]string, table, col string, v int) int {
+	t.Helper()
+
+	db, err := getTestConnection(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType])
+	if err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	defer db.Close()
+	var n int
+	if err := db.QueryRowContext(ctx, fmt.Sprintf("select count(*) from %s where %s = %d", table, col, v)).Scan(&n); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+
+	return n
+}
+
+// Invariant 6: with the key column's unique index dropped while the
+// destination runs, and inside the key check's TTL, writing a key that exists
+// must not leave two rows: INSERT ... ON DUPLICATE KEY UPDATE no longer sees
+// a duplicate and adds a row. The write is verified in its transaction and
+// rolled back.
+//
+// guard: destination-upsert-verifies-one-row tests=^TestDestination_UniqueIndexDroppedMidRunKeepsOneRow$
+// guard: destination-delete-verifies-one-row tests=^TestDestination_UniqueIndexDroppedMidRunKeepsOneRow$
+func TestDestination_UniqueIndexDroppedMidRunKeepsOneRow(t *testing.T) { //nolint:paralleltest // vtgate dials race inside vitess
+	is := is.New(t)
+	ctx := context.Background()
+	cfg := keysConfig(ctx, t, "create table %s (id bigint not null auto_increment, u bigint not null, v varchar(8), "+
+		"primary key (id), unique key uu (u))", "u")
+	table := cfg[ConfigTable]
+
+	d := new(Destination) // default TTL: the drop is inside it
+	is.NoErr(configureDestination(ctx, d, cfg))
+	is.NoErr(d.Open(ctx))
+	t.Cleanup(func() { _ = d.Teardown(ctx) })
+
+	upsert := func(v string) error {
+		_, err := d.Write(ctx, []opencdc.Record{{
+			Operation: opencdc.OperationUpdate,
+			Key:       opencdc.StructuredData{"u": 1},
+			Payload:   opencdc.Change{After: opencdc.StructuredData{"u": 1, "v": v}},
+		}})
+
+		return err
+	}
+	is.NoErr(upsert("a"))
+	is.NoErr(upsert("b")) // updates the row while the index exists
+	is.Equal(countRows(ctx, t, cfg, table, "u", 1), 1)
+
+	// A second destination accepts the key now, while the index exists, so
+	// its delete below runs inside its TTL with the pair still cached.
+	d2 := new(Destination)
+	is.NoErr(configureDestination(ctx, d2, cfg))
+	is.NoErr(d2.Open(ctx))
+	t.Cleanup(func() { _ = d2.Teardown(ctx) })
+
+	db, err := getTestConnection(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType])
+	is.NoErr(err)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, "alter table "+table+" drop index uu")
+	is.NoErr(err)
+
+	// The same key, twice, right after the drop.
+	for _, v := range []string{"c", "d"} {
+		err = upsert(v)
+		t.Logf("upsert after drop: %v", err)
+		is.True(err != nil) // the write is refused, not committed
+	}
+	is.Equal(countRows(ctx, t, cfg, table, "u", 1), 1) // one row with the key
+
+	// A delete by a key that now matches two rows is rolled back too.
+	_, err = db.ExecContext(ctx, "insert into "+table+" (u, v) values (1, 'dup')") //nolint:gosec // test table name
+	is.NoErr(err)
+	_, err = d2.Write(ctx, []opencdc.Record{{Operation: opencdc.OperationDelete, Key: opencdc.StructuredData{"u": 1}}})
+	t.Logf("delete after drop: %v", err)
+	is.Equal(iterator.CodeOf(err), writer.CodeDuplicateKeyRows)
+	is.Equal(countRows(ctx, t, cfg, table, "u", 1), 2) // nothing deleted
+}
+
+// Invariant 6: with lower_case_table_names=0 (vttestserver v21, and the Linux
+// default) "KC" and "kc" are different tables. Accepting the key of one must
+// not let a record that names the other skip its check.
+//
+// guard: destination-key-cache-exact-table tests=^TestDestination_KeyCacheTableNameIsCaseSensitive$
+func TestDestination_KeyCacheTableNameIsCaseSensitive(t *testing.T) { //nolint:paralleltest // vtgate dials race inside vitess
+	is := is.New(t)
+	ctx := context.Background()
+	base := "conduit_dest_case_" + strconv.FormatInt(time.Now().UnixNano(), 36)
+	upper, lower := strings.ToUpper(base), base
+
+	cfg := keysConfig(ctx, t, "", "u")
+	db, err := getTestConnection(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType])
+	is.NoErr(err)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, "create table "+upper+" (id bigint not null, u bigint not null, primary key (id), unique key (u))")
+	is.NoErr(err)
+	_, err = db.ExecContext(ctx, "create table "+lower+" (a bigint not null, u bigint not null, primary key (a), key (u))")
+	is.NoErr(err)
+	t.Cleanup(func() {
+		_, _ = db.ExecContext(ctx, "drop table if exists "+upper)
+		_, _ = db.ExecContext(ctx, "drop table if exists "+lower)
+	})
+
+	cfg[ConfigTable] = upper
+	d := new(Destination)
+	is.NoErr(configureDestination(ctx, d, cfg))
+	is.NoErr(d.Open(ctx)) // the key of the upper-case table is unique
+	t.Cleanup(func() { _ = d.Teardown(ctx) })
+
+	_, err = d.Write(ctx, []opencdc.Record{{
+		Operation: opencdc.OperationDelete,
+		Metadata:  opencdc.Metadata{"vitess.table": lower},
+		Key:       opencdc.StructuredData{"u": 1},
+	}})
+	t.Logf("write to %s: %v", lower, err)
 	is.Equal(iterator.CodeOf(err), CodeKeyColumnNotUnique)
 }

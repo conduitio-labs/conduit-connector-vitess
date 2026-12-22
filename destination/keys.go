@@ -17,6 +17,7 @@ package destination
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -48,22 +49,65 @@ const keyCheckTTL = time.Minute
 // checked before its first write, not only the configured one at Open, and
 // no pair is trusted before it was checked.
 type keyChecker struct {
-	db       *sql.DB
+	// open opens a handle on vtgate for a target ("ks:-80@primary"); keycheck
+	// reads every shard at its primary.
+	open     func(target string) (*sql.DB, error)
 	keyspace string
-	ttl      time.Duration
-	now      func() time.Time
+
+	dbsMu sync.Mutex
+	dbs   map[string]*sql.DB
+
+	ttl time.Duration
+	now func() time.Time
 
 	mu sync.Mutex
 	// okUntil holds, per accepted pair, when it must be checked again.
 	okUntil map[string]time.Time
 }
 
-func newKeyChecker(db *sql.DB, keyspace string) *keyChecker {
-	return &keyChecker{db: db, keyspace: keyspace, ttl: keyCheckTTL, now: time.Now, okUntil: map[string]time.Time{}}
+func newKeyChecker(open func(target string) (*sql.DB, error), keyspace string) *keyChecker {
+	return &keyChecker{
+		open: open, keyspace: keyspace, dbs: map[string]*sql.DB{},
+		ttl: keyCheckTTL, now: time.Now, okUntil: map[string]time.Time{},
+	}
 }
 
+// pairOf is the cache key of a (table, key column) pair. The table name is
+// kept as given: with lower_case_table_names=0 (the Linux default, and what
+// vttestserver v21 runs) "T" and "t" are different tables. Column names are
+// case-insensitive in MySQL, so they are folded.
+//
+// guard: destination-key-cache-exact-table tests=^TestDestination_KeyCacheTableNameIsCaseSensitive$
 func pairOf(table, column string) string {
-	return strings.ToLower(table) + "\x00" + strings.ToLower(column)
+	return table + "\x00" + strings.ToLower(column)
+}
+
+// close closes the handles opened for the key checks.
+func (k *keyChecker) close() error {
+	k.dbsMu.Lock()
+	defer k.dbsMu.Unlock()
+	var errs []error
+	for t, db := range k.dbs {
+		errs = append(errs, db.Close())
+		delete(k.dbs, t)
+	}
+
+	return errors.Join(errs...)
+}
+
+func (k *keyChecker) db(target string) (*sql.DB, error) {
+	k.dbsMu.Lock()
+	defer k.dbsMu.Unlock()
+	if db, ok := k.dbs[target]; ok {
+		return db, nil
+	}
+	db, err := k.open(target)
+	if err != nil {
+		return nil, err
+	}
+	k.dbs[target] = db
+
+	return db, nil
 }
 
 // forget drops an accepted pair, so the next write checks it again. The
@@ -128,8 +172,12 @@ func (k *keyChecker) check(ctx context.Context, table, column string) error {
 	return nil
 }
 
-func (k *keyChecker) query(ctx context.Context, stmt string) ([][]string, error) {
-	rows, err := k.db.QueryContext(ctx, stmt)
+func (k *keyChecker) query(ctx context.Context, target, stmt string) ([][]string, error) {
+	db, err := k.db(target)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.QueryContext(ctx, stmt)
 	if err != nil {
 		return nil, err //nolint:wrapcheck // keycheck wraps it with what it was reading
 	}

@@ -18,12 +18,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"testing"
 	"time"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/matryer/is"
+	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 )
 
 // Tests for #198 and #199: a table the source cannot key or page by one
@@ -172,6 +174,124 @@ func TestSource_KeyColumnNotUniqueFailsClosed(t *testing.T) { //nolint:parallelt
 		_, code := openCode(ctx, t, cfg)
 		is.Equal(code, iterator.CodeKeyColumnNotUnique)
 	})
+
+	// xxhash hashes bytes, but MySQL compares 'a' and 'A' (and 'a ') as equal
+	// under utf8mb4_0900_ai_ci, so they land on different shards and each
+	// shard's unique index allows its own copy; keyset paging by the column
+	// then skips one of them. Seen on vttestserver v21.0.1 in the #200 review.
+	t.Run("sharded_case_insensitive_varchar_xxhash", func(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess
+		is := is.New(t)
+		table := freshTable("conduit_keys_ci")
+		cfg := prepareConfig(t, table)
+		cfg[ConfigKeyColumn] = "k"
+		cfg[ConfigOrderingColumn] = "k"
+		execSQL(ctx, t, cfg, fmt.Sprintf("create table %s (k varchar(20) not null, v int, primary key (k))", table))
+		execSQL(ctx, t, cfg, fmt.Sprintf("alter vschema on %s add vindex %s_xx(k) using xxhash", table, table))
+		waitTableReadable(ctx, t, cfg, table)
+		execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (k, v) values ('a', 1)", table))
+		execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (k, v) values ('A', 2)", table)) // accepted: another shard
+
+		_, code := openCode(ctx, t, cfg)
+		is.Equal(code, iterator.CodeKeyColumnNotUnique)
+	})
+
+	// The same column with the NO PAD binary collation compares bytes, as
+	// xxhash does, so it is accepted.
+	t.Run("sharded_binary_collation_varchar_xxhash_accepted", func(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess
+		is := is.New(t)
+		table := freshTable("conduit_keys_bin")
+		cfg := prepareConfig(t, table)
+		cfg[ConfigKeyColumn] = "k"
+		cfg[ConfigOrderingColumn] = "k"
+		execSQL(ctx, t, cfg, fmt.Sprintf("create table %s (k varchar(20) collate utf8mb4_0900_bin not null, v int, "+
+			"primary key (k))", table))
+		execSQL(ctx, t, cfg, fmt.Sprintf("alter vschema on %s add vindex %s_xx(k) using xxhash", table, table))
+		waitTableReadable(ctx, t, cfg, table)
+
+		_, code := openCode(ctx, t, cfg)
+		is.Equal(code, "")
+	})
+}
+
+// Invariant 6: the schema is read from every shard at its primary. A DDL is
+// applied shard by shard, and vtgate answers an information_schema query from
+// one arbitrary shard, so the index missing on one shard was seen only when
+// that shard happened to answer.
+//
+// guard: keys-read-from-every-shard tests=^TestSource_IndexMissingOnOneShardFailsClosed$
+func TestSource_IndexMissingOnOneShardFailsClosed(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	table := freshTable("conduit_keys_oneshard")
+	cfg := prepareConfig(t, table)
+	cfg[ConfigSnapshot] = "false"
+	cfg[ConfigKeyColumn] = "u"
+	execSQL(ctx, t, cfg, fmt.Sprintf("create table %s (int_column bigint not null, u bigint not null, "+
+		"primary key (int_column), unique key uu (u))", table))
+	execSQL(ctx, t, cfg, fmt.Sprintf("alter vschema on %s add vindex hash(u) using hash", table))
+	waitTableReadable(ctx, t, cfg, table)
+
+	// Drop the index on shard -40 only, through shard targeting.
+	shardCfg := maps.Clone(cfg)
+	shardCfg[ConfigKeyspace] = "test:-40"
+	execSQL(ctx, t, shardCfg, fmt.Sprintf("alter table %s drop index uu", table))
+
+	// Opened several times, so a check that reads one arbitrary shard is
+	// caught with high probability (3 of 4 shards still have the index).
+	for i := 0; i < 8; i++ {
+		_, code := openCode(ctx, t, cfg)
+		is.Equal(code, iterator.CodeKeyColumnNotUnique)
+	}
+}
+
+// Invariant 3: in an unsharded keyspace the unique index, equality and keyset
+// paging all use the column's collation, so a case-insensitive column that is
+// unique under it pages correctly: 'A' is refused next to 'a', and every row
+// is delivered at batchSize 1. This is why the collation rule applies to
+// sharded keyspaces only.
+func TestSource_Snapshot_CaseInsensitiveColumnUnshardedPagesCorrectly(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	cfg := keysTable(ctx, t, "conduit_keys_ci_unsharded",
+		"create table %s (a varchar(20) not null, v int, primary key (a))",
+		map[string]string{ConfigBatchSize: "1", ConfigKeyColumn: "a", ConfigOrderingColumn: "a"})
+	table := cfg[ConfigTable]
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (a, v) values ('a', 1), ('B', 2), ('c', 3), ('d ', 4)", table))
+	// 0900_ai_ci folds case and is NO PAD ('a ' differs from 'a').
+	for _, dup := range []string{"A", "b", "D "} {
+		if err := tryExec(ctx, cfg, fmt.Sprintf("insert into %s (a, v) values ('%s', 9)", table, dup)); err == nil {
+			t.Fatalf("insert %q next to its collation-equal value was accepted", dup)
+		}
+	}
+
+	s, code := openCode(ctx, t, cfg)
+	is.Equal(code, "")
+	readCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	got := map[int64]bool{}
+	for len(got) < 4 {
+		rec, err := readWithRetry(readCtx, t, s, 200*time.Millisecond)
+		is.NoErr(err)
+		var row struct {
+			V int64 `json:"v"`
+		}
+		is.NoErr(json.Unmarshal(rec.Payload.After.Bytes(), &row))
+		got[row.V] = true
+	}
+	is.Equal(got, map[int64]bool{1: true, 2: true, 3: true, 4: true})
+}
+
+// tryExec runs one statement and returns its error.
+func tryExec(ctx context.Context, cfg map[string]string, q string) error {
+	conn, err := vtgateconn.DialProtocol(ctx, grpcProtocol, cfg[ConfigAddress])
+	if err != nil {
+		return err //nolint:wrapcheck // test helper
+	}
+	defer conn.Close()
+	session := conn.Session(cfg[ConfigKeyspace]+"@"+cfg[ConfigTabletType], nil)
+	_, err = session.Execute(ctx, q, nil)
+
+	return err //nolint:wrapcheck // test helper
 }
 
 // Invariant 3: the snapshot pages by orderingColumn, so a column that repeats

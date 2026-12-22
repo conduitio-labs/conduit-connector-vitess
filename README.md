@@ -235,11 +235,20 @@ trust the configuration) and refuses to start if:
 - the table's indexes, shards or vindexes cannot be read, for example because the table does not exist or the user
   lacks the privilege (`vitess.source.key_uniqueness_unknown`).
 
-A column identifies one row when it has a `UNIQUE` or `PRIMARY KEY` index on it alone, is `NOT NULL`, and, in a
-sharded keyspace, is the column of the table's primary vindex, on it alone and of type `hash`, `xxhash`, `binary`,
-`binary_md5`, `numeric`, `reverse_bits`, `unicode_loose_md5` or `unicode_loose_xxhash`. A MySQL unique index holds per
-shard only; these vindexes put equal values on the same shard. Other vindex types (lookup, `null`,
-`numeric_static_map`, multi-column) are refused.
+A column identifies one row when, on every shard of the keyspace (each read at its primary, since a DDL is applied
+shard by shard and a replica can lag), it has a `UNIQUE` or `PRIMARY KEY` index on it alone and is `NOT NULL`. In a
+sharded keyspace a MySQL unique index holds per shard only, so the column must also be the table's primary vindex
+column, with a vindex that agrees with MySQL on which values are equal:
+
+- an integer column (`TINYINT` to `BIGINT`) with vindex `hash`, `numeric` or `reverse_bits` (they compare numbers);
+- a `VARBINARY` column, or a `VARCHAR` column with the NO PAD binary collation `utf8mb4_0900_bin`, with vindex
+  `binary`, `binary_md5`, `xxhash`, `unicode_loose_md5` or `unicode_loose_xxhash` (they hash bytes).
+
+Anything else is refused in a sharded keyspace: a case- or accent-insensitive collation such as the default
+`utf8mb4_0900_ai_ci` (MySQL calls `'a'` and `'A'` equal while the vindex sends them to different shards, so both can be
+stored and keyset paging skips one), a PAD SPACE collation, `CHAR` and `BINARY` (padded), and other vindex types (lookup,
+`null`, `numeric_static_map`, multi-column). In an unsharded keyspace any collation is accepted: the unique index,
+equality and paging all use the column's collation.
 
 The checks also run while the source reads: before every snapshot page, and in change capture before the first row
 after a DDL or a schema (FIELD) event for the table. If a column no longer identifies one row, for example because its
@@ -295,6 +304,12 @@ identify one row of the target table, as for the source (see [Key handling](#key
 `vitess.destination.key_uniqueness_unknown` if the table's indexes cannot be read. A record that names another table
 (metadata `vitess.table`) or key column (its key) is checked the same way before its first write, and the write fails
 with the same codes. Up to v0.2.1 a delete by one column of a composite primary key removed every row sharing that value.
+
+An upsert by key and a delete by key each run in a transaction that also checks that one row has the key afterwards (a
+locking count, or the rows deleted). If the key column's unique index was dropped since it was checked, `INSERT ... ON
+DUPLICATE KEY UPDATE` would add a second row, and a delete would remove several; instead the transaction is rolled back
+and the write fails with `vitess.destination.duplicate_key_rows`. The destination re-reads the keys at least once a
+minute and after any failed write, and refuses further writes once the column is no longer unique.
 
 ### Upsert Behavior
 
