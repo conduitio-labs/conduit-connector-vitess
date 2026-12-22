@@ -6,7 +6,7 @@ require (
 	github.com/brianvoe/gofakeit v3.18.0+incompatible
 	github.com/conduitio/conduit-commons v0.14.0
 	github.com/conduitio/conduit-connector-protocol v0.12.1
-	github.com/conduitio/conduit-connector-sdk v0.18.4
+	github.com/conduitio/conduit-connector-sdk v0.18.5
 	github.com/doug-martin/goqu/v9 v9.27.1
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/matryer/is v1.4.1

@@ -90,12 +90,14 @@ Upgrading from v0.1.x:
   [Resetting a position](#resetting-a-position). Refs #176. This case comes from reading the vtgate source; it could not
   be reproduced on vttestserver, where one mysqld serves every shard.
 - **The source reads ahead by default.** v0.1.x was built on connector SDK v0.12.0, whose source middleware set
-  `sdk.batch.size` to `0` when it was unset (passthrough: one `Read` per record). v0.2.0 is built on SDK v0.18.4, where the
+  `sdk.batch.size` to `0` when it was unset (passthrough: one `Read` per record). v0.2.x is built on SDK v0.18, where the
   default is `100`: the SDK reads up to 100 records ahead of Conduit. Records read ahead but not yet handed to Conduit are
   dropped when the source stops and read again after a restart, because they were never acknowledged. To read one record
-  at a time as before, set `sdk.batch.size: "0"` and `sdk.batch.delay: "0"` on the source. In that mode a `Read` that
-  ignores context cancellation can still overlap `Teardown`
-  ([conduit-connector-sdk#453](https://github.com/ConduitIO/conduit-connector-sdk/issues/453)).
+  at a time as before, set `sdk.batch.size: "0"` and `sdk.batch.delay: "0"` on the source. From v0.2.1 (SDK v0.18.5) the
+  connector's `Teardown` never runs beside a live `Read` in that mode either: the SDK cancels the read, waits up to 30
+  seconds, and fails the teardown with `sdk.source.reader_not_stopped` if it is still running
+  ([conduit-connector-sdk#453](https://github.com/ConduitIO/conduit-connector-sdk/issues/453)). v0.2.0 (SDK v0.18.4) could
+  call `Teardown` beside a `Read` that ignored context cancellation.
 
 ### Transactions and restarts
 
