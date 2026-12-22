@@ -247,3 +247,88 @@ func TestSource_KeyUniquenessUnknownFailsClosed(t *testing.T) { //nolint:paralle
 	_, code := openCode(ctx, t, cfg)
 	is.Equal(code, iterator.CodeKeyUniquenessUnknown)
 }
+
+// readUntilError reads from s until it returns an error other than a backoff,
+// or ctx ends, and returns the values of column col of the records it read.
+func readUntilError(ctx context.Context, t *testing.T, s *Source, col string) ([]int64, error) {
+	t.Helper()
+
+	var got []int64
+	for {
+		rec, err := readWithRetry(ctx, t, s, 200*time.Millisecond)
+		if err != nil {
+			return got, err
+		}
+		row := map[string]any{}
+		is.New(t).NoErr(json.Unmarshal(rec.Payload.After.Bytes(), &row))
+		v, _ := row[col].(float64)
+		got = append(got, int64(v))
+	}
+}
+
+// Invariant 6: the key column was unique at Open, and a DDL drops its index
+// while change capture runs. The source must stop with the coded error at the
+// first row after the DDL and emit nothing from that point on, so no
+// position past the DDL can be acked.
+//
+// guard: cdc-rechecks-keys-after-ddl tests=^TestSource_CDC_UniqueIndexDroppedMidRunFailsClosed$
+func TestSource_CDC_UniqueIndexDroppedMidRunFailsClosed(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	cfg := keysTable(ctx, t, "conduit_keys_cdc_ddl",
+		"create table %s (a bigint not null, u bigint not null, v varchar(8), primary key (a), unique key uu (u))",
+		map[string]string{ConfigSnapshot: "false", ConfigKeyColumn: "u"})
+	table := cfg[ConfigTable]
+
+	s, code := openCode(ctx, t, cfg)
+	is.Equal(code, "")
+
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (a, u, v) values (1, 1, 'before')", table))
+	readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rec, err := readWithRetry(readCtx, t, s, 200*time.Millisecond)
+	is.NoErr(err) // the stream runs and delivers the row from before the DDL
+	is.Equal(rec.Operation, opencdc.OperationCreate)
+
+	execSQL(ctx, t, cfg, fmt.Sprintf("alter table %s drop index uu", table))
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (a, u, v) values (2, 1, 'after')", table))
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (a, u, v) values (3, 3, 'after')", table))
+
+	readCtx2, cancel2 := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel2()
+	got, err := readUntilError(readCtx2, t, s, "a")
+	t.Logf("after the DDL: records %v, error %v", got, err)
+	is.Equal(len(got), 0) // no record after the DDL
+	is.Equal(iterator.CodeOf(err), iterator.CodeKeyColumnNotUnique)
+}
+
+// Invariant 3: the ordering column was unique at Open, and its index is
+// dropped between two snapshot pages. The snapshot must stop with the coded
+// error before it reads the next page by a column that can now repeat.
+//
+// guard: snapshot-rechecks-keys-per-page tests=^TestSource_Snapshot_OrderingIndexDroppedMidRunFailsClosed$
+func TestSource_Snapshot_OrderingIndexDroppedMidRunFailsClosed(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
+	is := is.New(t)
+	ctx := context.Background()
+	cfg := keysTable(ctx, t, "conduit_keys_snap_ddl",
+		"create table %s (id bigint not null, a bigint not null, v varchar(8), primary key (id), unique key ua (a))",
+		map[string]string{ConfigBatchSize: "1", ConfigKeyColumn: "id", ConfigOrderingColumn: "a"})
+	table := cfg[ConfigTable]
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (id, a, v) values (1, 1, 'x'), (2, 2, 'y')", table))
+
+	s, code := openCode(ctx, t, cfg)
+	is.Equal(code, "")
+	readCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	rec, err := readWithRetry(readCtx, t, s, 200*time.Millisecond)
+	is.NoErr(err) // first page, read while the index exists
+	is.Equal(rec.Operation, opencdc.OperationSnapshot)
+
+	execSQL(ctx, t, cfg, fmt.Sprintf("alter table %s drop index ua", table))
+	execSQL(ctx, t, cfg, fmt.Sprintf("insert into %s (id, a, v) values (3, 1, 'dup')", table))
+
+	got, err := readUntilError(readCtx, t, s, "id")
+	t.Logf("after the DDL: records %v, error %v", got, err)
+	is.Equal(len(got), 0) // no page read after the DDL
+	is.Equal(iterator.CodeOf(err), iterator.CodeOrderingColumnNotUnique)
+}

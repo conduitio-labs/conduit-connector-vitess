@@ -72,7 +72,15 @@ type cdc struct {
 	failed error
 	// pendingRows are the ROW events of the transaction being read, in order;
 	// only the listen goroutine touches it.
-	pendingRows    []pendingRow
+	pendingRows []pendingRow
+	// recheckKeys re-reads the table's keys and returns a coded error if the
+	// key column no longer identifies one row (see Combined.checkKeys); nil
+	// in tests that do not need it.
+	recheckKeys func(context.Context) error
+	// recheckDue is set by a DDL or FIELD event: the table's schema may have
+	// changed, so the keys are checked again before the next ROW event.
+	// Only the listen goroutine touches it.
+	recheckDue     bool
 	table          string
 	keyColumn      string
 	orderingColumn string
@@ -90,6 +98,9 @@ type cdcParams struct {
 	OrderingColumn string
 	Columns        []string
 	Position       *Position
+	// RecheckKeys, if set, is run before the first ROW event after a DDL or
+	// FIELD event.
+	RecheckKeys func(context.Context) error
 }
 
 // newCDC creates new instance of the CDC.
@@ -107,6 +118,7 @@ func newCDC(ctx context.Context, params cdcParams) (*cdc, error) {
 		keyColumn:      params.KeyColumn,
 		orderingColumn: params.OrderingColumn,
 		position:       params.Position,
+		recheckKeys:    params.RecheckKeys,
 		done:           streamCtx.Done(),
 		cancel:         cancel,
 		ctxErr:         streamCtx.Err,
@@ -372,8 +384,12 @@ func (c *cdc) listen(ctx context.Context) {
 						return
 					}
 
+				case eventType == binlogdata.VEventType_DDL:
+					c.recheckDue = true
+
 				case eventType == binlogdata.VEventType_FIELD:
 					c.fields = event.FieldEvent.Fields
+					c.recheckDue = true
 
 				case eventType == binlogdata.VEventType_ROW:
 					if c.fields == nil {
@@ -382,6 +398,30 @@ func (c *cdc) listen(ctx context.Context) {
 
 						continue
 					}
+
+					// Invariant 6: the key column was unique at Open, but a
+					// DDL can drop its index while the stream runs. After a
+					// DDL or FIELD event the keys are read again before this
+					// row is kept; if the column no longer identifies one
+					// row, or the check cannot run, the stream stops with the
+					// coded error and nothing from this transaction on is
+					// emitted, so no position past the DDL is acked.
+					// guard: cdc-rechecks-keys-after-ddl tests=^TestSource_CDC_UniqueIndexDroppedMidRunFailsClosed$
+					if c.recheckDue && c.recheckKeys != nil {
+						if err := c.recheckKeys(ctx); err != nil {
+							// A check cut short by Stop or Teardown is the
+							// shutdown, not a refusal.
+							if c.isDone() {
+								c.reportStopped()
+
+								return
+							}
+							c.errCh <- err
+
+							return
+						}
+					}
+					c.recheckDue = false
 
 					// Invariant 3: every row event of a transaction is kept
 					// until its VGTID. Keeping only the last one dropped the

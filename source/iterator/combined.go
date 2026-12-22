@@ -175,6 +175,7 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 			BatchSize:      params.BatchSize,
 			Position:       params.Position,
 			StartGtids:     combined.startGtids,
+			RecheckKeys:    combined.recheckKeys(true),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("init snapshot iterator: %w", err)
@@ -207,6 +208,7 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 			OrderingColumn: params.OrderingColumn,
 			Columns:        params.Columns,
 			Position:       position,
+			RecheckKeys:    combined.recheckKeys(false),
 		})
 		if err != nil {
 			return nil, fmt.Errorf("init cdc iterator: %w", err)
@@ -333,7 +335,8 @@ func (c *Combined) switchToCDCIterator(ctx context.Context) (*cdc, error) {
 		// not from "current", so the changes made during the snapshot are
 		// replayed.
 		// guard: switch-starts-cdc-at-start-gtid tests=^TestCombined_SwitchStartsCDCAtStartGTID$
-		Position: &Position{Mode: ModeCDC, Keyspace: c.keyspace, ShardGtids: c.startGtids},
+		Position:    &Position{Mode: ModeCDC, Keyspace: c.keyspace, ShardGtids: c.startGtids},
+		RecheckKeys: c.recheckKeys(false),
 	})
 	if err != nil {
 		// A switch that lost the race with Stop fails because the connection
@@ -476,6 +479,17 @@ func (c *Combined) checkKeys(ctx context.Context, snapshotRuns bool) (string, er
 	}
 
 	return keyColumn, nil
+}
+
+// recheckKeys returns a function that runs checkKeys again while the
+// iterator runs, for the column the source resolved at Open; the ordering
+// column too when paging (snapshot). It returns the same coded errors.
+func (c *Combined) recheckKeys(paging bool) func(context.Context) error {
+	return func(ctx context.Context) error {
+		_, err := c.checkKeys(ctx, paging)
+
+		return err
+	}
 }
 
 // sessionQuery runs statements on a vtgate session for keycheck.

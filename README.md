@@ -241,6 +241,11 @@ sharded keyspace, is the column of the table's primary vindex, on it alone and o
 shard only; these vindexes put equal values on the same shard. Other vindex types (lookup, `null`,
 `numeric_static_map`, multi-column) are refused.
 
+The checks also run while the source reads: before every snapshot page, and in change capture before the first row
+after a DDL or a schema (FIELD) event for the table. If a column no longer identifies one row, for example because its
+unique index was dropped, the source stops with the same code and emits nothing after the schema change, so its
+position stays at or before it. The destination re-checks a key column at least once a minute and after a failed write.
+
 Up to v0.2.1 the source accepted these tables and lost data silently: a composite primary key `(a, b)` was keyed by
 `a`, so rows `(1, 1)` and `(1, 2)` had the same key and a destination that deletes by key removed both when one was
 deleted; and a snapshot paged by a column with repeated values skipped the rows that shared a value across a page
