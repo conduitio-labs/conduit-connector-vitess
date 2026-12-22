@@ -29,6 +29,7 @@ import (
 	"vitess.io/vitess/go/vt/vtgate/grpcvtgateconn"
 	"vitess.io/vitess/go/vt/vtgate/vtgateconn"
 
+	"github.com/conduitio-labs/conduit-connector-vitess/internal/keycheck"
 	"github.com/conduitio-labs/conduit-connector-vitess/retrydialer"
 	"github.com/conduitio/conduit-commons/opencdc"
 )
@@ -46,12 +47,6 @@ var (
 	// used for register a new Dialer with GRPC authentication.
 	// If the GRPC options is not present, the value will be the default "grpc" one.
 	vitessProtocolName = "conduit_vitess_grpc"
-
-	// queryTablePrimaryKey is a SQL query that returns the first primary key found in a table.
-	queryTablePrimaryKey = `select column_name
-	from information_schema.key_column_usage
-	where table_name = '%s' and constraint_name = 'primary'
-	limit 1;`
 
 	once sync.Once
 )
@@ -144,9 +139,12 @@ func NewCombined(ctx context.Context, params CombinedParams) (*Combined, error) 
 		return nil, fmt.Errorf("vtgateconn dial: %w", err)
 	}
 
-	combined.keyColumn, err = combined.getKeyColumn(ctx)
+	snapshotRuns := params.Snapshot && (params.Position == nil || params.Position.Mode == ModeSnapshot)
+	combined.keyColumn, err = combined.checkKeys(ctx, snapshotRuns)
 	if err != nil {
-		return nil, fmt.Errorf("get key column: %w", err)
+		_ = combined.closeConn()
+
+		return nil, err
 	}
 
 	switch position := params.Position; {
@@ -390,35 +388,113 @@ func (c *Combined) closeConn() error {
 	return nil
 }
 
-// getKeyColumn first looks at the c.keyColumn and returns it if it's not empty,
-// otherwise it tries to get a primary key from a database and returns it if found.
-// If both cases are not true the method returns c.orderingColumn.
-func (c *Combined) getKeyColumn(ctx context.Context) (string, error) {
-	if c.keyColumn != "" {
-		return c.keyColumn, nil
-	}
-
+// checkKeys returns the column records are keyed by and refuses, with a
+// coded error, a table this source cannot read without losing or merging rows
+// (see package keycheck). Uniqueness is read from the database, not taken from
+// the configuration, and a table whose keys cannot be read is refused.
+//
+// The key column is keyColumn if set, else the primary key if it has exactly
+// one column, else (no primary key) orderingColumn, as before. The ordering
+// column is checked only when a snapshot will run: change capture does not
+// page by it.
+func (c *Combined) checkKeys(ctx context.Context, snapshotRuns bool) (string, error) {
 	target := strings.Join([]string{c.keyspace, c.tabletType}, "@")
-	session := c.conn.Session(target, &query.ExecuteOptions{
-		IncludedFields: query.ExecuteOptions_ALL,
-	})
+	session := c.conn.Session(target, &query.ExecuteOptions{IncludedFields: query.ExecuteOptions_ALL})
 
-	query := fmt.Sprintf(queryTablePrimaryKey, c.table)
-
-	result, err := session.Execute(ctx, query, nil)
+	// Invariant 6: a table whose key uniqueness cannot be read is refused,
+	// never assumed unique.
+	// guard: key-uniqueness-unknown-fails-closed tests=^TestSource_KeyUniquenessUnknownFailsClosed$
+	table, err := keycheck.Load(ctx, sessionQuery(session), c.keyspace, c.table)
 	if err != nil {
-		return "", fmt.Errorf("session execute: %w", err)
-	}
-
-	// get the first row as a raw string
-	// if the resulting set of rows is not empty.
-	if len(result.Rows) > 0 && len(result.Rows[0]) > 0 {
-		if primaryKeyColumnName := result.Rows[0][0].RawStr(); primaryKeyColumnName != "" {
-			return primaryKeyColumnName, nil
+		return "", &CodedError{
+			Code: CodeKeyUniquenessUnknown,
+			Path: pathTable,
+			Message: fmt.Sprintf("cannot tell whether the key and ordering columns of table %s in keyspace %s are unique",
+				c.table, c.keyspace),
+			Fix: "check that the table exists in the keyspace and that the vtgate user can read information_schema and " +
+				"run SHOW VSCHEMA VINDEXES and SHOW VITESS_SHARDS; " + keycheck.Fix,
+			Err: err,
 		}
 	}
 
-	return c.orderingColumn, nil
+	keyColumn := c.keyColumn
+	switch {
+	case keyColumn != "":
+	case len(table.PrimaryKey) == 1:
+		keyColumn = table.PrimaryKey[0]
+	case len(table.PrimaryKey) == 0:
+		keyColumn = c.orderingColumn
+	}
+
+	if len(table.PrimaryKey) > 1 {
+		// Invariant 6: a composite primary key is keyed by all its columns
+		// or refused; keyed by one, rows sharing that value are merged, a
+		// delete of one removes the others, and a key change looks like an
+		// update of the same row.
+		// guard: composite-primary-key-refused tests=^TestSource_CompositePrimaryKeyFailsClosed$
+		if ok, why := table.Unique(keyColumn); keyColumn == "" || !ok {
+			if keyColumn == "" {
+				why = "keyColumn is not set"
+			}
+
+			return "", &CodedError{
+				Code: CodeCompositePrimaryKey,
+				Path: pathKeyColumn,
+				Message: fmt.Sprintf("table %s has a primary key of %d columns (%s), and the source keys records "+
+					"by one column; %s, so rows would be merged or deleted together at the destination",
+					c.table, len(table.PrimaryKey), strings.Join(table.PrimaryKey, ", "), why),
+				Fix: "set keyColumn to a column that is unique on its own, or " + keycheck.Fix,
+			}
+		}
+	}
+
+	// Invariant 6: records are keyed by a column that identifies one row.
+	// guard: key-column-not-unique-refused tests=^TestSource_KeyColumnNotUniqueFailsClosed$
+	if ok, why := table.Unique(keyColumn); !ok {
+		return "", &CodedError{
+			Code: CodeKeyColumnNotUnique,
+			Path: pathKeyColumn,
+			Message: fmt.Sprintf("the source keys records of table %s by column %q, which does not identify one row: "+
+				"%s; rows sharing a value would be merged or deleted together at the destination", c.table, keyColumn, why),
+			Fix: keycheck.Fix,
+		}
+	}
+
+	// Invariant 3: keyset paging by a column that repeats skips the rows
+	// that share a value across a page boundary (#198).
+	// guard: ordering-column-not-unique-refused tests=^(TestSource_OrderingColumnNotUniqueFailsClosed|TestSource_Snapshot_NonUniqueOrderingColumnPaging)$
+	if snapshotRuns {
+		if ok, why := table.Unique(c.orderingColumn); !ok {
+			return "", &CodedError{
+				Code: CodeOrderingColumnNotUnique,
+				Path: pathOrderingColumn,
+				Message: fmt.Sprintf("the snapshot of table %s pages by column %q, which does not identify one row: %s; "+
+					"rows that share a value across a page boundary would be skipped", c.table, c.orderingColumn, why),
+				Fix: keycheck.Fix,
+			}
+		}
+	}
+
+	return keyColumn, nil
+}
+
+// sessionQuery runs statements on a vtgate session for keycheck.
+func sessionQuery(session *vtgateconn.VTGateSession) keycheck.Query {
+	return func(ctx context.Context, stmt string) ([][]string, error) {
+		res, err := session.Execute(ctx, stmt, nil)
+		if err != nil {
+			return nil, err //nolint:wrapcheck // keycheck wraps it with what it was reading
+		}
+		rows := make([][]string, len(res.Rows))
+		for i, r := range res.Rows {
+			rows[i] = make([]string, len(r))
+			for j, v := range r {
+				rows[i][j] = v.ToString()
+			}
+		}
+
+		return rows, nil
+	}
 }
 
 // registerCustomVitessDialer registers a custom dialer. If the username and password arguments are provided,

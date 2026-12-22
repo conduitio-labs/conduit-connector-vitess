@@ -42,6 +42,7 @@ type Writer struct {
 	table       string
 	keyColumn   string
 	columnTypes map[string]string
+	checkKey    func(ctx context.Context, table, column string) error
 }
 
 // Params is an incoming params for the NewWriter function.
@@ -49,6 +50,10 @@ type Params struct {
 	DB        *sql.DB
 	Table     string
 	KeyColumn string
+	// CheckKey returns an error if column does not identify one row of table.
+	// The writer calls it before every delete, and before every upsert that
+	// updates by key. Nil skips the check (tests only).
+	CheckKey func(ctx context.Context, table, column string) error
 }
 
 // NewWriter creates new instance of the Writer.
@@ -57,6 +62,7 @@ func NewWriter(ctx context.Context, params Params) (*Writer, error) {
 		db:        params.DB,
 		table:     params.Table,
 		keyColumn: params.KeyColumn,
+		checkKey:  params.CheckKey,
 	}
 
 	columnTypes, err := columntypes.GetColumnTypes(ctx, writer.db, writer.table)
@@ -122,6 +128,14 @@ func (w *Writer) upsert(ctx context.Context, record opencdc.Record) error {
 
 	columns, values := w.extractColumnsAndValues(payload)
 
+	// Invariant 6: an upsert by key updates the one row with that key; by a
+	// column that repeats it would add a row and leave the old one.
+	if _, byKey := payload[keyColumn]; byKey && w.checkKey != nil {
+		if err := w.checkKey(ctx, tableName, keyColumn); err != nil {
+			return err
+		}
+	}
+
 	query, err := w.buildUpsertQuery(tableName, keyColumn, columns, values)
 	if err != nil {
 		return fmt.Errorf("build upsert query: %w", err)
@@ -154,6 +168,14 @@ func (w *Writer) delete(ctx context.Context, record opencdc.Record) error {
 	keyValue, ok := key[keyColumn]
 	if !ok {
 		return ErrEmptyKey
+	}
+
+	// Invariant 6: a delete by a column that repeats removes every row that
+	// shares the value.
+	if w.checkKey != nil {
+		if err := w.checkKey(ctx, tableName, keyColumn); err != nil {
+			return err
+		}
 	}
 
 	query, err := w.buildDeleteQuery(tableName, keyColumn, keyValue)

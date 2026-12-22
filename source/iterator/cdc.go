@@ -528,7 +528,7 @@ func (c *cdc) splitKeyChange(rc *binlogdata.RowChange, fields []*query.Field) ([
 	if keyIdx < 0 || keyIdx >= len(before) || keyIdx >= len(after) {
 		return nil, &CodedError{
 			Code: CodeKeyColumnMissing,
-			Path: "keyColumn",
+			Path: pathKeyColumn,
 			Message: fmt.Sprintf("an update on table %s has no value for the key column %q in its row images, "+
 				"so the source cannot tell whether it changed the key", c.table, c.keyColumn),
 			Fix: "set keyColumn to a column of the table (its name is case-sensitive here) " +

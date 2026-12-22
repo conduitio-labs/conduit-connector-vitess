@@ -56,7 +56,10 @@ func (d *Destination) Config() sdk.DestinationConfig {
 	return &d.config
 }
 
-// Open makes sure everything is prepared to receive records.
+// Open makes sure everything is prepared to receive records. It refuses, with
+// a coded error, a configured key column that does not identify one row of the
+// configured table (see package keycheck); records that name another table or
+// key column are checked the same way on first use.
 func (d *Destination) Open(ctx context.Context) error {
 	configuration := vitessdriver.Configuration{
 		Address: d.config.Address,
@@ -88,10 +91,18 @@ func (d *Destination) Open(ctx context.Context) error {
 		return fmt.Errorf("ping vtgate: %w", err)
 	}
 
+	keys := newKeyChecker(db, d.config.Keyspace)
+	if err := keys.check(ctx, d.config.Table, d.config.KeyColumn); err != nil {
+		_ = db.Close()
+
+		return err
+	}
+
 	d.writer, err = writer.NewWriter(ctx, writer.Params{
 		DB:        db,
 		Table:     d.config.Table,
 		KeyColumn: d.config.KeyColumn,
+		CheckKey:  keys.check,
 	})
 	if err != nil {
 		return fmt.Errorf("init writer: %w", err)

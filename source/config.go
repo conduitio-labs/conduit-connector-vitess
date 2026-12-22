@@ -30,8 +30,15 @@ type Config struct {
 	config.Config
 
 	// OrderingColumn is a name of a column that the connector will use for ordering rows.
+	// When a snapshot runs, it must identify one row: a UNIQUE or PRIMARY KEY
+	// index on it alone, NOT NULL, and in a sharded keyspace a unique vindex on
+	// it. Otherwise Open fails with vitess.source.ordering_column_not_unique.
 	OrderingColumn string `json:"orderingColumn" validate:"required"`
 	// KeyColumn is a column name that records should use for their Key fields.
+	// It must identify one row (as for orderingColumn). If empty, the table's
+	// primary key is used when it has one column. A table whose primary key has
+	// several columns is refused unless keyColumn names a column that is unique on
+	// its own (vitess.source.composite_primary_key).
 	// Max length is 64, see [MySQL Identifier Length Limits].
 	//
 	// [MySQL Identifier Length Limits]: https://dev.mysql.com/doc/refman/8.0/en/identifier-length.html
