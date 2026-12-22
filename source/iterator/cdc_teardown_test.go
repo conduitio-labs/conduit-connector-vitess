@@ -19,6 +19,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/conduitio/conduit-commons/opencdc"
@@ -64,6 +65,7 @@ func newTeardownCDC(ctx context.Context, block bool) *cdc {
 		done:     streamCtx.Done(),
 		cancel:   cancel,
 		ctxErr:   streamCtx.Err,
+		exited:   make(chan struct{}),
 		table:    "users", keyColumn: "int_column", orderingColumn: "int_column",
 	}
 }
@@ -224,5 +226,154 @@ func TestCDC_StopReasonDecidesWhetherItIsClean(t *testing.T) { //nolint:parallel
 		is.True(errors.Is(err, ErrStopped))
 		is.True(errors.Is(err, context.DeadlineExceeded))
 		is.True(!errors.Is(err, context.Canceled)) // the SDK reports this as a failure
+	})
+}
+
+// heldReader is a stream whose Recv sees the cancellation only when the test
+// releases it, the way a real gRPC stream takes a moment to fail after its
+// context is cancelled.
+type heldReader struct {
+	done    <-chan struct{}
+	release chan struct{}
+}
+
+func (r heldReader) Recv() ([]*binlogdata.VEvent, error) {
+	<-r.done
+	<-r.release
+
+	return nil, context.Canceled
+}
+
+// lateRecordReader is a stream that, once the test releases it after the
+// cancellation, still hands the listener one transaction, then fails as a
+// cancelled stream does.
+type lateRecordReader struct {
+	done    <-chan struct{}
+	release chan struct{}
+	sent    *bool
+}
+
+func (r lateRecordReader) Recv() ([]*binlogdata.VEvent, error) {
+	if *r.sent {
+		return nil, context.Canceled
+	}
+	<-r.done
+	<-r.release
+	*r.sent = true
+
+	return []*binlogdata.VEvent{fieldEvent(), rowEventOf("1"), vgtidEvent("MySQL56/u:1-2")}, nil
+}
+
+// Regression test for #191. Between a stop and the listener's report of it,
+// HasNext answered "no record, no error", so a passthrough Read on the
+// cancelled context returned sdk.ErrBackoffRetry instead of the clean stop, at
+// random (TestSource_Stop_PassthroughModeEndsCleanly failed about 1 in 6). Once
+// the stream context has ended, HasNext must wait for the listener and then
+// report the stop, whether the stop found the listener in Recv or before it.
+//
+// guard: cdc-hasnext-waits-for-listener-after-stop tests=^TestCDC_HasNextAfterStopWaitsForTheListener$
+// guard: cdc-listener-reports-stop-signal tests=^TestCDC_HasNextAfterStopWaitsForTheListener$
+func TestCDC_HasNextAfterStopWaitsForTheListener(t *testing.T) {
+	t.Parallel()
+
+	type answer struct {
+		hasNext bool
+		err     error
+	}
+
+	for name, inRecv := range map[string]bool{
+		"stopped while the listener waits in Recv":     true,
+		"stopped before the listener reads the stream": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			synctest.Test(t, func(t *testing.T) {
+				is := is.New(t)
+
+				c := newTeardownCDC(context.Background(), true)
+				release := make(chan struct{})
+				c.reader = heldReader{done: c.done, release: release}
+
+				if inRecv {
+					go c.listen(context.Background())
+					synctest.Wait() // the listener is in Recv
+					is.NoErr(c.Stop(context.Background()))
+				} else {
+					is.NoErr(c.Stop(context.Background()))
+					go c.listen(context.Background())
+				}
+
+				answered := make(chan answer, 1)
+				go func() {
+					hasNext, err := c.HasNext(context.Background())
+					answered <- answer{hasNext, err}
+				}()
+
+				// Every goroutine has answered, ended or is blocked: in
+				// particular a listener held in Recv has not reported yet.
+				synctest.Wait()
+				if inRecv {
+					select {
+					case a := <-answered:
+						t.Fatalf("HasNext answered (%v, %v) before the listener reported the stop", a.hasNext, a.err)
+					default:
+					}
+				}
+
+				close(release)
+				a := <-answered
+				is.True(!a.hasNext)
+				is.True(errors.Is(a.err, ErrStopped))
+				is.True(errors.Is(a.err, context.Canceled)) // a clean stop for the SDK
+			})
+		})
+	}
+
+	// The listener's send of a record it got after the cancellation picks at
+	// random between the free slot and the closed context, so the case runs
+	// many times: a record that made it into the channel must come out before
+	// the stop error, never after it (invariant 3).
+	t.Run("a record queued after the stop comes out before the stop error", func(t *testing.T) {
+		t.Parallel()
+
+		queued := 0
+		for range 64 {
+			synctest.Test(t, func(t *testing.T) {
+				is := is.New(t)
+
+				c := newTeardownCDC(context.Background(), true)
+				release := make(chan struct{})
+				c.reader = lateRecordReader{done: c.done, release: release, sent: new(bool)}
+				go c.listen(context.Background())
+				synctest.Wait() // the listener is in Recv
+				is.NoErr(c.Stop(context.Background()))
+
+				answered := make(chan answer, 1)
+				go func() {
+					hasNext, err := c.HasNext(context.Background())
+					answered <- answer{hasNext, err}
+				}()
+				close(release)
+				a := <-answered
+
+				if a.hasNext {
+					queued++
+					rec, err := c.Next(context.Background())
+					is.NoErr(err)
+					is.Equal(string(rec.Key.Bytes()), `{"int_column":1}`)
+
+					a.hasNext, a.err = c.HasNext(context.Background())
+				}
+				is.Equal(len(c.records), 0) // nothing left behind the stop error
+				is.True(!a.hasNext)
+				is.True(errors.Is(a.err, ErrStopped))
+				is.True(errors.Is(a.err, context.Canceled))
+			})
+		}
+		t.Logf("record queued after the stop in %d of 64 runs", queued)
+		if queued == 0 {
+			t.Fatal("no run queued a record after the stop: the case tested nothing")
+		}
 	})
 }
