@@ -414,7 +414,7 @@ func (c *cdc) streamError(received bool, err error) error {
 		Message: fmt.Sprintf("the change stream could not start from the saved GTID %s",
 			gtidsString(c.position.ShardGtids)),
 		Fix: "look for \"purged required binary logs\" in the vtgate and vttablet logs. If the binary logs were purged, " +
-			"restart the snapshot (reset the source's position) and raise the binary log retention " +
+			"restart the snapshot (delete and recreate the source connector so it has no position) and raise the binary log retention " +
 			"(binlog_expire_logs_seconds) above the snapshot duration; otherwise check that vtgate is reachable",
 		Err: err,
 	}

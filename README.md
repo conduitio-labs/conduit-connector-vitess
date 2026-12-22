@@ -129,16 +129,38 @@ The source cannot tell a lost start point from two harmless cases, and refuses t
 - **No record was acknowledged yet.** A pipeline restarted before its table had any change (or before the destination
   acknowledged one) has no saved position and is refused, although nothing was missed.
 
-To continue, reset the source deliberately: recreate the source connector under a new ID (Conduit then calls
-`LifecycleOnCreated` again), or reset the pipeline's saved position, and start the pipeline. With the snapshot on (the
-default) the source then re-reads the table, which recovers inserts and updates but not rows deleted upstream in the
-meantime; with `snapshot: false` it starts from the present, and changes made before the reset are not delivered. See
-[Resetting a position](#resetting-a-position).
+Both false refusals stay until the source has a durable start point that survives a restart before the first
+acknowledgement; that is an open follow-up, [#195](https://github.com/conduitio-labs/conduit-connector-vitess/issues/195).
+The Conduit fix for ConduitIO/conduit#3813 (below) does not remove them.
+
+To continue, delete the source connector and create it again; Conduit has no operation that clears only a position. A
+new connector has no position and Conduit calls its `LifecycleOnCreated`, so it opens as a first start:
+
+- **Pipeline managed through the API:** stop the pipeline (`conduit pipelines stop <pipeline-id>`), delete the
+  connector (`DELETE /v1/connectors/{id}`), create it again (`POST /v1/connectors` with the same `type`, `plugin`,
+  `pipeline_id` and `config`; Conduit assigns a new ID), and start the pipeline (`conduit pipelines start
+  <pipeline-id>`). Deleting the whole pipeline (`DELETE /v1/pipelines/{id}`) needs its connectors deleted first, so it
+  comes to the same thing.
+- **Pipeline from a pipeline config file:** give the source connector a new `id` in the file, then apply it with
+  `conduit pipelines apply <file> --allow-position-reset`, or restart Conduit once with
+  `--pipelines.allow-position-reset=<pipeline-id>`. Conduit refuses a change that drops a source position without that
+  flag (`provisioning.position_reset_refused`). Keeping the same `id` keeps the connector and is refused again.
+
+What the recreated source recovers depends on `snapshot`:
+
+- **Snapshot on (the default):** it re-reads the table, so rows inserted or updated since the first start arrive (rows
+  already at the destination arrive again and are upserted by key). Rows deleted upstream in the meantime stay at the
+  destination, because no delete is delivered for them.
+- **`snapshot: false`:** it starts from the GTID set the primary has executed when it opens. Inserts, updates and deletes
+  made before that point are not delivered.
+
+See also [Resetting a position](#resetting-a-position).
 
 Not closed by the connector: Conduit stores that the connector has started within about a second of the first start (its
 persister delay), so a Conduit crash inside that window makes the next start look like a first start again, and a
 change-capture-only source starts from the present. The fix belongs in Conduit and is tracked in
-[ConduitIO/conduit#3813](https://github.com/ConduitIO/conduit/issues/3813).
+[ConduitIO/conduit#3813](https://github.com/ConduitIO/conduit/issues/3813) (fix ConduitIO/conduit#3814). It closes only
+this window.
 
 Upgrading from v0.2.0: a pipeline that ran on v0.2.0 and never acknowledged a record restarts with no position and is
 refused; v0.2.0 would have started again from the present. Reset it deliberately. A pipeline with a saved position is not
@@ -154,7 +176,9 @@ without `current` are read unchanged.
 #### Resetting a position
 
 To reset, stop the pipeline, delete and recreate the source connector so it has no saved position, and start the
-pipeline. What the source then does depends on the snapshot setting:
+pipeline. Conduit has no operation that clears only a position; the API and pipeline-config-file steps are under
+[Restart before the first acknowledgement](#restart-before-the-first-acknowledgement). What the source then does depends
+on the snapshot setting:
 
 - **Snapshot on (the default): inserts and updates made while the pipeline was stopped are recovered; deletes made in
   that window are not delivered.** With no saved position the source captures the executed GTID set, snapshots the
