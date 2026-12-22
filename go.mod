@@ -7,7 +7,7 @@ require (
 	github.com/conduitio/conduit-commons v0.14.0
 	github.com/conduitio/conduit-connector-protocol v0.12.1
 	github.com/conduitio/conduit-connector-sdk v0.18.4
-	github.com/doug-martin/goqu/v9 v9.19.0
+	github.com/doug-martin/goqu/v9 v9.27.1
 	github.com/hashicorp/go-hclog v1.6.3
 	github.com/matryer/is v1.4.1
 	github.com/rs/zerolog v1.35.1
@@ -60,7 +60,6 @@ require (
 	github.com/iskorotkov/avro/v2 v2.34.0 // indirect
 	github.com/jpillora/backoff v1.1.0 // indirect
 	github.com/json-iterator/go v1.1.12 // indirect
-	github.com/lib/pq v1.10.9 // indirect
 	github.com/magiconair/properties v1.8.7 // indirect
 	github.com/mattn/go-colorable v0.1.15 // indirect
 	github.com/mattn/go-isatty v0.0.22 // indirect
