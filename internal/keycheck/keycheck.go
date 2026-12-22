@@ -30,10 +30,11 @@
 //   - MySQL has a UNIQUE (or PRIMARY) index on that column alone, and the
 //     column is NOT NULL (NULLs repeat under a unique index and are skipped by
 //     keyset paging); and
-//   - the keyspace has a single shard, or the table has a Vitess unique vindex
-//     on that column alone. A MySQL unique index holds per shard only; a unique
-//     vindex sends equal values to the same shard (or, for a unique lookup
-//     vindex, enforces uniqueness itself), which makes it global.
+//   - the keyspace has a single shard, or the table's primary vindex is on that
+//     column alone and of a type that computes the shard from the value alone
+//     (shardingVindexTypes). A MySQL unique index holds per shard only; such a
+//     vindex puts equal values on the same shard, where the index sees them.
+//     Both conditions are required; the vindex alone proves nothing.
 //
 // Everything is read from information_schema and the vschema through vtgate,
 // never taken from configuration. When any of it cannot be read, Load returns
@@ -55,14 +56,23 @@ import (
 // database/sql handle.
 type Query func(ctx context.Context, stmt string) ([][]string, error)
 
-// uniqueVindexTypes are the Vitess (v21) vindex types whose IsUnique is true
-// and that take one column: one value maps to at most one keyspace ID. A type
-// not listed here (including a newer one) is treated as not unique, so an
-// unknown vindex fails closed.
-var uniqueVindexTypes = []string{
-	"binary", "binary_md5", "consistent_lookup_unique", "hash", "lookup_hash_unique",
-	"lookup_unique", "lookup_unicodeloosemd5_hash_unique", "null", "numeric",
-	"numeric_static_map", "reverse_bits", "unicode_loose_md5", "unicode_loose_xxhash", "xxhash",
+// shardingVindexTypes are the vindex types that, as a table's primary vindex,
+// send equal values of its column to the same shard. Each was checked in the
+// Vitess v0.21.1 source (go/vt/vtgate/vindexes), the version vttestserver
+// v21.0.1 runs: IsUnique is true, NeedsVCursor is false, and Map computes the
+// keyspace ID from the value alone, with no lookup table, parameters or state.
+//
+// Left out, so they fail closed: lookup vindexes (they use a vcursor and
+// cannot be primary), "null" (maps every value to one fixed keyspace ID; safe
+// in principle, but not needed and not tested here), "numeric_static_map"
+// (its mapping comes from a parameter file), "region_*" and "cfc" (several
+// columns or prefix semantics), "multicol", and any type added after v21.
+//
+// Invariant 6: only proven types make a per-shard unique index global.
+// guard: sharding-vindex-types-proven tests=^TestSource_KeyColumnNotUniqueFailsClosed$
+var shardingVindexTypes = []string{
+	"binary", "binary_md5", "hash", "numeric", "reverse_bits", //nolint:goconst // vindex type names, each written once here; tests repeat them
+	"unicode_loose_md5", "unicode_loose_xxhash", "xxhash",
 }
 
 // Table is what the database says about a table's keys. Column names are
@@ -80,8 +90,10 @@ type Table struct {
 	notNull map[string]bool
 	// shards is the number of shards of the keyspace.
 	shards int
-	// uniqueVindex holds columns with a Vitess unique vindex on them alone.
-	uniqueVindex map[string]bool
+	// shardedBy is the (lower-case) column of the table's primary vindex,
+	// when that vindex is on one column and of a type in shardingVindexTypes;
+	// "" otherwise.
+	shardedBy string
 }
 
 // Load reads the keys of table in keyspace. It fails if the table does not
@@ -89,11 +101,10 @@ type Table struct {
 func Load(ctx context.Context, query Query, keyspace, table string) (Table, error) {
 	q := withRetries(query)
 	t := Table{
-		Keyspace:     keyspace,
-		Name:         table,
-		uniqueAlone:  map[string]bool{},
-		notNull:      map[string]bool{},
-		uniqueVindex: map[string]bool{},
+		Keyspace:    keyspace,
+		Name:        table,
+		uniqueAlone: map[string]bool{},
+		notNull:     map[string]bool{},
 	}
 	name := quoteString(table)
 
@@ -141,14 +152,19 @@ func Load(ctx context.Context, query Query, keyspace, table string) (Table, erro
 		if err != nil {
 			return t, fmt.Errorf("read the vindexes of %s: %w", table, err)
 		}
-		for _, v := range vindexes {
-			// Columns, Name, Type, Params, Owner.
+		// Rows are Columns, Name, Type, Params, Owner, in the order of the
+		// table's column vindexes; the first is the primary vindex, which
+		// decides the shard of a row (v0.21.1 planbuilder/show.go and
+		// vindexes/vschema.go). Only it counts: a secondary vindex does not
+		// place rows.
+		if len(vindexes) > 0 {
+			v := vindexes[0]
 			if len(v) < 3 {
 				return t, fmt.Errorf("read the vindexes of %s: unexpected row %q", table, v)
 			}
 			col := strings.ToLower(strings.TrimSpace(v[0]))
-			if col != "" && !strings.Contains(col, ",") && slices.Contains(uniqueVindexTypes, strings.ToLower(v[2])) {
-				t.uniqueVindex[col] = true
+			if col != "" && !strings.Contains(col, ",") && slices.Contains(shardingVindexTypes, strings.ToLower(v[2])) {
+				t.shardedBy = col
 			}
 		}
 	}
@@ -226,9 +242,13 @@ func (t Table) Unique(column string) (bool, string) {
 		return false, fmt.Sprintf("column %q of table %s has no UNIQUE or PRIMARY KEY index on it alone", column, t.Name)
 	case !t.notNull[col]:
 		return false, fmt.Sprintf("column %q of table %s is nullable (NULLs repeat under a unique index)", column, t.Name)
-	case t.shards > 1 && !t.uniqueVindex[col]:
+	// A vindex is never proof of uniqueness on its own: this case is reached
+	// only when the column already has a unique index on every shard, and it
+	// adds that equal values cannot sit on two shards.
+	case t.shards > 1 && t.shardedBy != col:
 		return false, fmt.Sprintf("column %q of table %s is unique per shard only: keyspace %s has %d shards and "+
-			"the table has no unique vindex on that column alone", column, t.Name, t.Keyspace, t.shards)
+			"the table's primary vindex is not a deterministic one on that column alone (%s)",
+			column, t.Name, t.Keyspace, t.shards, strings.Join(shardingVindexTypes, ", "))
 	default:
 		return true, ""
 	}
@@ -236,7 +256,7 @@ func (t Table) Unique(column string) (bool, string) {
 
 // Fix is the remedy every refusal names until multi-column keys land.
 const Fix = "use a table or ordering column with a single-column unique key (UNIQUE or PRIMARY KEY on that column " +
-	"alone, NOT NULL, and in a sharded keyspace a unique vindex on it); multi-column keys are tracked in " +
+	"alone, NOT NULL, and in a sharded keyspace the primary vindex on it, of type hash, xxhash, binary, binary_md5, numeric, reverse_bits, unicode_loose_md5 or unicode_loose_xxhash); multi-column keys are tracked in " +
 	"https://github.com/conduitio-labs/conduit-connector-vitess/issues/43"
 
 // quoteString returns s as a MySQL string literal.

@@ -236,7 +236,10 @@ trust the configuration) and refuses to start if:
   lacks the privilege (`vitess.source.key_uniqueness_unknown`).
 
 A column identifies one row when it has a `UNIQUE` or `PRIMARY KEY` index on it alone, is `NOT NULL`, and, in a
-sharded keyspace, has a unique vindex on it alone (a MySQL unique index holds per shard only).
+sharded keyspace, is the column of the table's primary vindex, on it alone and of type `hash`, `xxhash`, `binary`,
+`binary_md5`, `numeric`, `reverse_bits`, `unicode_loose_md5` or `unicode_loose_xxhash`. A MySQL unique index holds per
+shard only; these vindexes put equal values on the same shard. Other vindex types (lookup, `null`,
+`numeric_static_map`, multi-column) are refused.
 
 Up to v0.2.1 the source accepted these tables and lost data silently: a composite primary key `(a, b)` was keyed by
 `a`, so rows `(1, 1)` and `(1, 2)` had the same key and a destination that deletes by key removed both when one was

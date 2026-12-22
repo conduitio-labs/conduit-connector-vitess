@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/destination/writer"
 	"github.com/conduitio-labs/conduit-connector-vitess/retrydialer"
@@ -44,6 +45,8 @@ type Destination struct {
 
 	writer Writer
 	config Config
+	// keyCheckTTL, if set, replaces keyCheckTTL (tests only).
+	keyCheckTTL time.Duration
 }
 
 // NewDestination creates new instance of the Destination.
@@ -92,6 +95,9 @@ func (d *Destination) Open(ctx context.Context) error {
 	}
 
 	keys := newKeyChecker(db, d.config.Keyspace)
+	if d.keyCheckTTL > 0 {
+		keys.ttl = d.keyCheckTTL
+	}
 	if err := keys.check(ctx, d.config.Table, d.config.KeyColumn); err != nil {
 		_ = db.Close()
 
@@ -103,6 +109,7 @@ func (d *Destination) Open(ctx context.Context) error {
 		Table:     d.config.Table,
 		KeyColumn: d.config.KeyColumn,
 		CheckKey:  keys.check,
+		ForgetKey: keys.forget,
 	})
 	if err != nil {
 		return fmt.Errorf("init writer: %w", err)

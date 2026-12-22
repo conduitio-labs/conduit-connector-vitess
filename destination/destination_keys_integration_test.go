@@ -130,3 +130,45 @@ func TestDestination_KeyUniquenessUnknownFailsClosed(t *testing.T) { //nolint:pa
 	is.Equal(iterator.CodeOf(err), CodeKeyUniquenessUnknown)
 	_ = d.Teardown(ctx)
 }
+
+// Invariant 6: a key column accepted at Open is not trusted forever. When the
+// unique index is dropped while the destination runs, a write after the
+// check TTL is refused instead of deleting by a column that now repeats.
+//
+// guard: destination-key-check-expires tests=^TestDestination_UniqueIndexDroppedAfterOpenFailsClosed$
+func TestDestination_UniqueIndexDroppedAfterOpenFailsClosed(t *testing.T) { //nolint:paralleltest // vtgate dials race inside vitess
+	is := is.New(t)
+	ctx := context.Background()
+	cfg := keysConfig(ctx, t, "create table %s (id bigint not null, u bigint not null, v varchar(8), "+
+		"primary key (id), unique key uu (u))", "u")
+
+	const ttl = time.Second
+	d := &Destination{keyCheckTTL: ttl}
+	is.NoErr(configureDestination(ctx, d, cfg))
+	is.NoErr(d.Open(ctx))
+	t.Cleanup(func() { _ = d.Teardown(ctx) })
+
+	write := func(u int, op opencdc.Operation) error {
+		rec := opencdc.Record{Operation: op, Key: opencdc.StructuredData{"u": u}}
+		if op != opencdc.OperationDelete {
+			rec.Payload.After = opencdc.StructuredData{"id": u, "u": u, "v": "x"}
+		}
+		_, err := d.Write(ctx, []opencdc.Record{rec})
+
+		return err
+	}
+	is.NoErr(write(1, opencdc.OperationCreate))
+
+	db, err := getTestConnection(ctx, cfg[ConfigAddress], cfg[ConfigKeyspace], cfg[ConfigTabletType])
+	is.NoErr(err)
+	defer db.Close()
+	_, err = db.ExecContext(ctx, "alter table "+cfg[ConfigTable]+" drop index uu")
+	is.NoErr(err)
+
+	time.Sleep(ttl + 500*time.Millisecond)
+	err = write(1, opencdc.OperationDelete)
+	t.Logf("write after drop: %v", err)
+	is.Equal(iterator.CodeOf(err), CodeKeyColumnNotUnique)
+	err = write(2, opencdc.OperationCreate)
+	is.Equal(iterator.CodeOf(err), CodeKeyColumnNotUnique)
+}

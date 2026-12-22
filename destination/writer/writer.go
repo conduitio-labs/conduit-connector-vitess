@@ -43,6 +43,7 @@ type Writer struct {
 	keyColumn   string
 	columnTypes map[string]string
 	checkKey    func(ctx context.Context, table, column string) error
+	forgetKey   func(table, column string)
 }
 
 // Params is an incoming params for the NewWriter function.
@@ -54,6 +55,9 @@ type Params struct {
 	// The writer calls it before every delete, and before every upsert that
 	// updates by key. Nil skips the check (tests only).
 	CheckKey func(ctx context.Context, table, column string) error
+	// ForgetKey, if set, is called when a statement by column on table fails,
+	// so that CheckKey reads the table's keys again before the next write.
+	ForgetKey func(table, column string)
 }
 
 // NewWriter creates new instance of the Writer.
@@ -63,6 +67,7 @@ func NewWriter(ctx context.Context, params Params) (*Writer, error) {
 		table:     params.Table,
 		keyColumn: params.KeyColumn,
 		checkKey:  params.CheckKey,
+		forgetKey: params.ForgetKey,
 	}
 
 	columnTypes, err := columntypes.GetColumnTypes(ctx, writer.db, writer.table)
@@ -143,6 +148,8 @@ func (w *Writer) upsert(ctx context.Context, record opencdc.Record) error {
 
 	_, err = w.db.ExecContext(ctx, query)
 	if err != nil {
+		w.forget(tableName, keyColumn)
+
 		return fmt.Errorf("exec upsert: %w", err)
 	}
 
@@ -185,6 +192,8 @@ func (w *Writer) delete(ctx context.Context, record opencdc.Record) error {
 
 	_, err = w.db.ExecContext(ctx, query)
 	if err != nil {
+		w.forget(tableName, keyColumn)
+
 		return fmt.Errorf("exec delete: %w", err)
 	}
 
@@ -250,6 +259,13 @@ func (w *Writer) buildDeleteQuery(table string, keyColumn string, keyValue any) 
 	}
 
 	return query, nil
+}
+
+// forget tells the key checker that a statement on table by column failed.
+func (w *Writer) forget(table, column string) {
+	if w.forgetKey != nil {
+		w.forgetKey(table, column)
+	}
 }
 
 // getTableName returns either the records metadata value for table

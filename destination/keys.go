@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/internal/keycheck"
 	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
@@ -36,31 +37,57 @@ const (
 	CodeKeyUniquenessUnknown = "vitess.destination.key_uniqueness_unknown"
 )
 
+// keyCheckTTL is how long an accepted (table, key column) pair is trusted
+// before it is checked again. A DDL that drops the unique index while the
+// destination runs is noticed within this time, or at once if a write fails.
+const keyCheckTTL = time.Minute
+
 // keyChecker refuses (table, key column) pairs that do not identify one row,
-// and remembers the pairs it accepted. Records can name their own table
-// (metadata vitess.table) and key column (the record key), so each new pair is
-// checked on first use, not only the configured one at Open.
+// and remembers the pairs it accepted for ttl. Records can name their own
+// table (metadata vitess.table) and key column (the record key), so a pair is
+// checked before its first write, not only the configured one at Open, and
+// no pair is trusted before it was checked.
 type keyChecker struct {
 	db       *sql.DB
 	keyspace string
+	ttl      time.Duration
+	now      func() time.Time
 
 	mu sync.Mutex
-	ok map[string]bool
+	// okUntil holds, per accepted pair, when it must be checked again.
+	okUntil map[string]time.Time
 }
 
 func newKeyChecker(db *sql.DB, keyspace string) *keyChecker {
-	return &keyChecker{db: db, keyspace: keyspace, ok: map[string]bool{}}
+	return &keyChecker{db: db, keyspace: keyspace, ttl: keyCheckTTL, now: time.Now, okUntil: map[string]time.Time{}}
+}
+
+func pairOf(table, column string) string {
+	return strings.ToLower(table) + "\x00" + strings.ToLower(column)
+}
+
+// forget drops an accepted pair, so the next write checks it again. The
+// writer calls it when a statement on the pair fails: a schema change is one
+// cause, and re-reading the keys costs one Open-time lookup.
+func (k *keyChecker) forget(table, column string) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+	delete(k.okUntil, pairOf(table, column))
 }
 
 // check returns nil if column identifies one row of table, and a coded error
 // otherwise, including when that cannot be determined.
 func (k *keyChecker) check(ctx context.Context, table, column string) error {
-	pair := strings.ToLower(table) + "\x00" + strings.ToLower(column)
+	pair := pairOf(table, column)
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	if k.ok[pair] {
+	// Invariant 6: an accepted pair is trusted for ttl only, so an index
+	// dropped while the destination runs stops writes within ttl.
+	// guard: destination-key-check-expires tests=^TestDestination_UniqueIndexDroppedAfterOpenFailsClosed$
+	if until, ok := k.okUntil[pair]; ok && k.now().Before(until) {
 		return nil
 	}
+	delete(k.okUntil, pair)
 
 	// Invariant 6: a destination table whose key uniqueness cannot be read
 	// is not written, never assumed unique.
@@ -96,7 +123,7 @@ func (k *keyChecker) check(ctx context.Context, table, column string) error {
 			Fix:     keycheck.Fix,
 		}
 	}
-	k.ok[pair] = true
+	k.okUntil[pair] = k.now().Add(k.ttl)
 
 	return nil
 }

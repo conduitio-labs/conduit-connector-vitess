@@ -81,13 +81,38 @@ func TestUnique_Unsharded(t *testing.T) {
 func TestUnique_ShardedNeedsUniqueVindex(t *testing.T) {
 	t.Parallel()
 	f := pq1
-	f.vindexes = [][]string{{"u", "hash", "hash", "", ""}, {"n", "lk", "lookup", "", ""}, {"a, b", "mc", "multicol", "", ""}}
+	f.vindexes = [][]string{{"u", "xxh", "xxhash", "", ""}, {"n", "lk", "lookup", "", ""}}
 	tbl, err := Load(context.Background(), f.query, "test", "pq1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if ok, why := tbl.Unique("u"); !ok {
 		t.Errorf("u with hash vindex: %s", why)
+	}
+	for _, vindexes := range [][][]string{
+		{{"u", "lk", "lookup", "", ""}},                                       // not a sharding vindex
+		{{"u", "nv", "null", "", ""}},                                         // not proven
+		{{"u", "sm", "numeric_static_map", "", ""}},                           // not proven
+		{{"a", "hash", "hash", "", ""}, {"u", "lk", "lookup_unique", "", ""}}, // u not primary
+		{{"u, n", "mc", "multicol", "", ""}},                                  // several columns
+	} {
+		f.vindexes = vindexes
+		tbl, err = Load(context.Background(), f.query, "test", "pq1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok, _ := tbl.Unique("u"); ok {
+			t.Errorf("u with vindexes %q: unique, want refused", vindexes)
+		}
+	}
+	// A primary vindex on a column without a unique index proves nothing.
+	f.vindexes = [][]string{{"v", "hash", "hash", "", ""}}
+	tbl, err = Load(context.Background(), f.query, "test", "pq1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := tbl.Unique("v"); ok {
+		t.Error("v with a hash vindex and no unique index: unique, want refused")
 	}
 	f.vindexes = [][]string{{"u", "lk", "lookup", "", ""}}
 	tbl, err = Load(context.Background(), f.query, "test", "pq1")

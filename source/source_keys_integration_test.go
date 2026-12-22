@@ -136,8 +136,8 @@ func TestSource_KeyColumnNotUniqueFailsClosed(t *testing.T) { //nolint:parallelt
 	}
 
 	// In a sharded keyspace a MySQL unique index holds per shard only. The
-	// key column must be a unique vindex column.
-	t.Run("sharded_unique_per_shard_only", func(t *testing.T) {
+	// key column must also be the column of the table's primary vindex.
+	t.Run("sharded_unique_per_shard_only", func(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess
 		is := is.New(t)
 		table := freshTable("conduit_keys_sharded")
 		cfg := prepareConfig(t, table)
@@ -155,6 +155,22 @@ func TestSource_KeyColumnNotUniqueFailsClosed(t *testing.T) { //nolint:parallelt
 		cfg[ConfigKeyColumn] = "int_column"
 		_, code = openCode(ctx, t, cfg)
 		is.Equal(code, "")
+	})
+
+	// A unique index plus a primary vindex on the column is not enough when
+	// the vindex type is not one proven to place equal values on one shard
+	// (here "null"); the check fails closed.
+	t.Run("sharded_primary_vindex_type_not_proven", func(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess
+		is := is.New(t)
+		table := freshTable("conduit_keys_nullvdx")
+		cfg := prepareConfig(t, table)
+		cfg[ConfigSnapshot] = "false"
+		execSQL(ctx, t, cfg, fmt.Sprintf("create table %s (int_column bigint not null, primary key (int_column))", table))
+		execSQL(ctx, t, cfg, fmt.Sprintf("alter vschema on %s add vindex %s_nv(int_column) using `null`", table, table))
+		waitTableReadable(ctx, t, cfg, table)
+
+		_, code := openCode(ctx, t, cfg)
+		is.Equal(code, iterator.CodeKeyColumnNotUnique)
 	})
 }
 

@@ -31,7 +31,7 @@ type Config struct {
 
 	// OrderingColumn is a name of a column that the connector will use for ordering rows.
 	// When a snapshot runs, it must identify one row: a UNIQUE or PRIMARY KEY
-	// index on it alone, NOT NULL, and in a sharded keyspace a unique vindex on
+	// index on it alone, NOT NULL, and in a sharded keyspace the primary vindex on
 	// it. Otherwise Open fails with vitess.source.ordering_column_not_unique.
 	OrderingColumn string `json:"orderingColumn" validate:"required"`
 	// KeyColumn is a column name that records should use for their Key fields.
