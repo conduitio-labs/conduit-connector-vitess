@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/conduitio-labs/conduit-connector-vitess/source/iterator"
 	"github.com/conduitio/conduit-commons/opencdc"
 	"github.com/matryer/is"
 )
@@ -30,7 +31,9 @@ import (
 // update of a primary vindex column ("VT12001: unsupported: you cannot UPDATE
 // primary vindex columns", vttestserver v21.0.1), so the key can change in an
 // unsharded keyspace, or in a sharded one where the key column is not the
-// primary vindex. Both are covered, with the statement from the issue.
+// primary vindex. The second is refused at Open since v0.2.2 (the key column
+// is unique per shard only); the first is covered with the statement from the
+// issue.
 //
 // guard: key-change-emits-delete-of-old-key tests=^(TestCDC_KeyChangingUpdateDeletesTheOldKey|TestSource_CDC_KeyChangeRemovesTheOldRow)$
 func TestSource_CDC_KeyChangeRemovesTheOldRow(t *testing.T) { //nolint:paralleltest // concurrent vtgate dials race inside vitess (grpcvtgateconn.Dial)
@@ -38,9 +41,14 @@ func TestSource_CDC_KeyChangeRemovesTheOldRow(t *testing.T) { //nolint:parallelt
 		name     string
 		keyspace string
 		vindex   string // the primary vindex column; empty in an unsharded keyspace
+		// wantCode, if set, is the code Open refuses the table with. A key
+		// column that is not the vindex is unique per shard only, so since
+		// v0.2.2 the source refuses it (key_column_not_unique) instead of
+		// keying records by a value two shards can share.
+		wantCode string
 	}{
 		{name: "unsharded", keyspace: "unsharded"},
-		{name: "sharded_key_is_not_the_vindex", keyspace: "test", vindex: "bigint_column"},
+		{name: "sharded_key_is_not_the_vindex", keyspace: "test", vindex: "bigint_column", wantCode: iterator.CodeKeyColumnNotUnique},
 	}
 
 	for _, tc := range cases { //nolint:paralleltest // see above: vtgate dials must not run concurrently
@@ -65,6 +73,12 @@ func TestSource_CDC_KeyChangeRemovesTheOldRow(t *testing.T) { //nolint:parallelt
 
 			s := new(Source)
 			is.NoErr(configureSource(ctx, s, cfg))
+			if tc.wantCode != "" {
+				err := openFirstRun(ctx, s)
+				is.Equal(iterator.CodeOf(err), tc.wantCode)
+
+				return
+			}
 			is.NoErr(openFirstRun(ctx, s))
 			t.Cleanup(func() { _ = s.Teardown(ctx) })
 

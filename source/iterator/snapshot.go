@@ -54,6 +54,10 @@ type snapshot struct {
 	// position the snapshot emits carries it, so a restart before or after the
 	// switch to CDC still starts CDC from it.
 	startGtids []*binlogdata.ShardGtid
+	// recheckKeys re-reads the table's keys and returns a coded error if the
+	// key or ordering column no longer identifies one row; nil in tests that
+	// do not need it.
+	recheckKeys func(context.Context) error
 }
 
 // snapshotParams is an incoming params for the newSnapshot function.
@@ -69,6 +73,8 @@ type snapshotParams struct {
 	Position       *Position
 	// StartGtids is the GTID set captured before the snapshot began.
 	StartGtids []*binlogdata.ShardGtid
+	// RecheckKeys, if set, is run before every page is read.
+	RecheckKeys func(context.Context) error
 }
 
 // newSnapshot creates a new instance of the snapshot iterator.
@@ -82,6 +88,7 @@ func newSnapshot(params snapshotParams) (*snapshot, error) {
 		batchSize:      params.BatchSize,
 		keyspace:       params.Keyspace,
 		startGtids:     params.StartGtids,
+		recheckKeys:    params.RecheckKeys,
 	}
 
 	target := strings.Join([]string{params.Keyspace, params.TabletType}, "@")
@@ -129,6 +136,17 @@ func (s *snapshot) stop(ctx context.Context) error {
 // table, columns, orderingColumn, batchSize and the current position,
 // and converts them to the opencdc.Record.
 func (s *snapshot) loadRecords(ctx context.Context) error {
+	// Invariant 3: paging by a column whose unique index was dropped since
+	// Open skips rows that share a value across a page boundary (#198). The
+	// snapshot does not see DDL events, so the keys are read again before
+	// every page; the cost is a few metadata reads per batchSize rows.
+	// guard: snapshot-rechecks-keys-per-page tests=^TestSource_Snapshot_OrderingIndexDroppedMidRunFailsClosed$
+	if s.recheckKeys != nil {
+		if err := s.recheckKeys(ctx); err != nil {
+			return err
+		}
+	}
+
 	selectDataset := goqu.Dialect("mysql").Select()
 
 	if len(s.columns) > 0 {

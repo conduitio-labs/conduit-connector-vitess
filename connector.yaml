@@ -4,7 +4,7 @@ specification:
   summary: The Vitess source and destination plugin for Conduit, written in Go.
   description: |
     The Vitess connector is one of Conduit plugins. It provides both, a source and a destination Vitess connector.
-  version: v0.2.1
+  version: v0.2.2
   author: Meroxa, Inc.
   source:
     parameters:
@@ -23,7 +23,11 @@ specification:
           - type: required
             value: ""
       - name: orderingColumn
-        description: OrderingColumn is a name of a column that the connector will use for ordering rows.
+        description: |-
+          OrderingColumn is a name of a column that the connector will use for ordering rows.
+          When a snapshot runs, it must identify one row: a UNIQUE or PRIMARY KEY
+          index on it alone, NOT NULL, and in a sharded keyspace the primary vindex on
+          it. Otherwise Open fails with vitess.source.ordering_column_not_unique.
         type: string
         default: ""
         validations:
@@ -56,6 +60,10 @@ specification:
       - name: keyColumn
         description: |-
           KeyColumn is a column name that records should use for their Key fields.
+          It must identify one row (as for orderingColumn). If empty, the table's
+          primary key is used when it has one column. A table whose primary key has
+          several columns is refused unless keyColumn names a column that is unique on
+          its own (vitess.source.composite_primary_key).
           Max length is 64, see [MySQL Identifier Length Limits].
 
           [MySQL Identifier Length Limits]: https://dev.mysql.com/doc/refman/8.0/en/identifier-length.html
@@ -182,6 +190,9 @@ specification:
       - name: keyColumn
         description: |-
           KeyColumn is a column name that is used to detect if the target table already contains the record.
+          It must identify one row of the target table: a UNIQUE or PRIMARY KEY index
+          on it alone, NOT NULL, and in a sharded keyspace the primary vindex on it.
+          Otherwise Open fails with vitess.destination.key_column_not_unique.
           Max length is 64, see [MySQL Identifier Length Limits].
 
           [MySQL Identifier Length Limits]: https://dev.mysql.com/doc/refman/8.0/en/identifier-length.html

@@ -198,7 +198,7 @@ A change-capture-only source can turn the snapshot on for the reset and leave it
 saved, the source resumes from it and does not snapshot again, whatever `snapshot` says.
 
 Error codes: `vitess.source.position_missing_gtid`, `vitess.source.snapshot_on_non_primary`, `vitess.source.position_current_gtid`, `vitess.source.invalid_address`, `vitess.source.invalid_tablet_type`, `vitess.source.gtid_capture_failed` (the GTID set could not be read
-before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID), `vitess.source.key_column_missing` (an update without the key column, see [Updates that change the key](#updates-that-change-the-key)), `vitess.source.start_position_lost` (a restart before the first acknowledgement, see [Restart before the first acknowledgement](#restart-before-the-first-acknowledgement)).
+before the snapshot), `vitess.source.gtid_unavailable` (the change stream could not start from the saved GTID), `vitess.source.key_column_missing` (an update without the key column, see [Updates that change the key](#updates-that-change-the-key)), `vitess.source.start_position_lost` (a restart before the first acknowledgement, see [Restart before the first acknowledgement](#restart-before-the-first-acknowledgement)), `vitess.source.composite_primary_key`, `vitess.source.key_column_not_unique`, `vitess.source.ordering_column_not_unique` and `vitess.source.key_uniqueness_unknown` (see [Key handling](#key-handling)).
 
 ### Configuration Options
 
@@ -207,8 +207,8 @@ before the snapshot), `vitess.source.gtid_unavailable` (the change stream could 
 | `address`        | The address pointed to a VTGate instance.<br />Format: `hostname:port`                                                                                                       | **true** |                                                           |
 | `table`          | The name of the table that the connector should read from.                                                                                                                   | **true** |                                                           |
 | `keyspace`       | The keyspace specifies a VTGate keyspace.                                                                                                                                    | **true** |                                                           |
-| `orderingColumn` | The name of a column that the connector will use for ordering rows. Its values must be unique and suitable for sorting, otherwise, the snapshot won't work correctly.        | **true** |                                                           |
-| `keyColumn`      | Column name that records should use for their `Key` fields.                                                                                                                  | false    | primary key of a `table` or value of the `orderingColumn` |
+| `orderingColumn` | The name of a column that the connector will use for ordering rows. When a snapshot runs it must identify one row (see [Key handling](#key-handling)); Open checks this.  | **true** |                                                           |
+| `keyColumn`      | Column name that records should use for their `Key` fields. It must identify one row (see [Key handling](#key-handling)).                                                     | false    | single-column primary key of `table`, or `orderingColumn` if the table has no primary key |
 | `username`       | Username of a VTGate user.<br />Required if your VTGate instance has a static authentication enabled.                                                                        | false    |                                                           |
 | `password`       | Password of a VTGate user.<br />Required if your VTGate instance has a static authentication enabled.                                                                        | false    |                                                           |
 | `tabletType`     | Specifies a VTGate tablet type. Must be `primary` when `snapshot` is on (see above).                                                                                    | false    | `primary`                                                 |
@@ -221,8 +221,45 @@ before the snapshot), `vitess.source.gtid_unavailable` (the change stream could 
 
 ### Key handling
 
-If the `keyColumn` field is not provided, then the connector will attempt to look up the primary key column of the
-table. If that can't be determined it will use a value of the `orderingColumn` field.
+If the `keyColumn` field is not provided, the connector uses the table's primary key if it has one column, and
+`orderingColumn` if the table has no primary key.
+
+The source keys every record by one column and pages the snapshot by one column, so both must identify one row. At
+Open the source reads the table's indexes from `information_schema` and its vindexes from the vschema (it does not
+trust the configuration) and refuses to start if:
+
+- the primary key has more than one column and `keyColumn` does not name a column that is unique on its own
+  (`vitess.source.composite_primary_key`);
+- the key column does not identify one row (`vitess.source.key_column_not_unique`);
+- a snapshot will run and `orderingColumn` does not identify one row (`vitess.source.ordering_column_not_unique`);
+- the table's indexes, shards or vindexes cannot be read, for example because the table does not exist or the user
+  lacks the privilege (`vitess.source.key_uniqueness_unknown`).
+
+A column identifies one row when, on every shard of the keyspace (each read at its primary, since a DDL is applied
+shard by shard and a replica can lag), it has a `UNIQUE` or `PRIMARY KEY` index on it alone and is `NOT NULL`. In a
+sharded keyspace a MySQL unique index holds per shard only, so the column must also be the table's primary vindex
+column, with a vindex that agrees with MySQL on which values are equal:
+
+- an integer column (`TINYINT` to `BIGINT`) with vindex `hash`, `numeric` or `reverse_bits` (they compare numbers);
+- a `VARBINARY` column, or a `VARCHAR` column with the NO PAD binary collation `utf8mb4_0900_bin`, with vindex
+  `binary`, `binary_md5`, `xxhash`, `unicode_loose_md5` or `unicode_loose_xxhash` (they hash bytes).
+
+Anything else is refused in a sharded keyspace: a case- or accent-insensitive collation such as the default
+`utf8mb4_0900_ai_ci` (MySQL calls `'a'` and `'A'` equal while the vindex sends them to different shards, so both can be
+stored and keyset paging skips one), a PAD SPACE collation, `CHAR` and `BINARY` (padded), and other vindex types (lookup,
+`null`, `numeric_static_map`, multi-column). In an unsharded keyspace any collation is accepted: the unique index,
+equality and paging all use the column's collation.
+
+The checks also run while the source reads: before every snapshot page, and in change capture before the first row
+after a DDL or a schema (FIELD) event for the table. If a column no longer identifies one row, for example because its
+unique index was dropped, the source stops with the same code and emits nothing after the schema change, so its
+position stays at or before it. The destination re-checks a key column at least once a minute and after a failed write.
+
+Up to v0.2.1 the source accepted these tables and lost data silently: a composite primary key `(a, b)` was keyed by
+`a`, so rows `(1, 1)` and `(1, 2)` had the same key and a destination that deletes by key removed both when one was
+deleted; and a snapshot paged by a column with repeated values skipped the rows that shared a value across a page
+boundary (#198). To use such a table, set `keyColumn` and `orderingColumn` to a column that is unique on its own (add
+one if needed). Keying by all the columns of a composite primary key is tracked in #43 and #199.
 
 #### Updates that change the key
 
@@ -258,6 +295,21 @@ handle different payloads and keys. Because of this, each record is individually
 If a record contains a `table` property in its metadata it will be inserted in that table, otherwise it will fall back
 to use the table configured in the connector. Thus, a Destination can support multiple tables in a the same connector,
 as long as the user has proper access to those tables.
+
+### Key column
+
+The destination deletes with `WHERE <key column> = <value>` and upserts by the key column, so the key column must
+identify one row of the target table, as for the source (see [Key handling](#key-handling)). Open checks the configured
+`table` and `keyColumn` and fails with `vitess.destination.key_column_not_unique`, or with
+`vitess.destination.key_uniqueness_unknown` if the table's indexes cannot be read. A record that names another table
+(metadata `vitess.table`) or key column (its key) is checked the same way before its first write, and the write fails
+with the same codes. Up to v0.2.1 a delete by one column of a composite primary key removed every row sharing that value.
+
+An upsert by key and a delete by key each run in a transaction that also checks that one row has the key afterwards (a
+locking count, or the rows deleted). If the key column's unique index was dropped since it was checked, `INSERT ... ON
+DUPLICATE KEY UPDATE` would add a second row, and a delete would remove several; instead the transaction is rolled back
+and the write fails with `vitess.destination.duplicate_key_rows`. The destination re-reads the keys at least once a
+minute and after any failed write, and refuses further writes once the column is no longer unique.
 
 ### Upsert Behavior
 

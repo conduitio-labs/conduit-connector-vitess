@@ -16,9 +16,12 @@ package destination
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
+	"time"
 
 	"github.com/conduitio-labs/conduit-connector-vitess/destination/writer"
 	"github.com/conduitio-labs/conduit-connector-vitess/retrydialer"
@@ -44,6 +47,9 @@ type Destination struct {
 
 	writer Writer
 	config Config
+	keys   *keyChecker
+	// keyCheckTTL, if set, replaces keyCheckTTL (tests only).
+	keyCheckTTL time.Duration
 }
 
 // NewDestination creates new instance of the Destination.
@@ -56,7 +62,10 @@ func (d *Destination) Config() sdk.DestinationConfig {
 	return &d.config
 }
 
-// Open makes sure everything is prepared to receive records.
+// Open makes sure everything is prepared to receive records. It refuses, with
+// a coded error, a configured key column that does not identify one row of the
+// configured table (see package keycheck); records that name another table or
+// key column are checked the same way on first use.
 func (d *Destination) Open(ctx context.Context) error {
 	configuration := vitessdriver.Configuration{
 		Address: d.config.Address,
@@ -88,10 +97,29 @@ func (d *Destination) Open(ctx context.Context) error {
 		return fmt.Errorf("ping vtgate: %w", err)
 	}
 
+	keys := newKeyChecker(func(target string) (*sql.DB, error) {
+		c := configuration
+		c.Target = target
+
+		return vitessdriver.OpenWithConfiguration(c) //nolint:wrapcheck // keycheck wraps it
+	}, d.config.Keyspace)
+	d.keys = keys
+	if d.keyCheckTTL > 0 {
+		keys.ttl = d.keyCheckTTL
+	}
+	if err := keys.check(ctx, d.config.Table, d.config.KeyColumn); err != nil {
+		_ = db.Close()
+		_ = keys.close()
+
+		return err
+	}
+
 	d.writer, err = writer.NewWriter(ctx, writer.Params{
 		DB:        db,
 		Table:     d.config.Table,
 		KeyColumn: d.config.KeyColumn,
+		CheckKey:  keys.check,
+		ForgetKey: keys.forget,
 	})
 	if err != nil {
 		return fmt.Errorf("init writer: %w", err)
@@ -113,9 +141,13 @@ func (d *Destination) Write(ctx context.Context, records []opencdc.Record) (int,
 
 // Teardown gracefully closes connections.
 func (d *Destination) Teardown(context.Context) error {
+	var errs []error
 	if d.writer != nil {
-		return d.writer.Close()
+		errs = append(errs, d.writer.Close())
+	}
+	if d.keys != nil {
+		errs = append(errs, d.keys.close())
 	}
 
-	return nil
+	return errors.Join(errs...)
 }

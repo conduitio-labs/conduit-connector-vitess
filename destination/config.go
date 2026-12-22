@@ -29,6 +29,9 @@ type Config struct {
 	config.Config
 
 	// KeyColumn is a column name that is used to detect if the target table already contains the record.
+	// It must identify one row of the target table: a UNIQUE or PRIMARY KEY index
+	// on it alone, NOT NULL, and in a sharded keyspace the primary vindex on it.
+	// Otherwise Open fails with vitess.destination.key_column_not_unique.
 	// Max length is 64, see [MySQL Identifier Length Limits].
 	//
 	// [MySQL Identifier Length Limits]: https://dev.mysql.com/doc/refman/8.0/en/identifier-length.html

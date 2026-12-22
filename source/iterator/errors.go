@@ -73,6 +73,24 @@ const (
 	// crash window in which Conduit calls LifecycleOnCreated twice is a
 	// different gap, ConduitIO/conduit#3813, and its fix does not remove them.
 	CodeStartPositionLost = "vitess.source.start_position_lost"
+	// CodeCompositePrimaryKey is returned at Open when the table's primary key
+	// has more than one column and the key column is not unique on its own:
+	// keyed by one column, rows that share it are merged, a delete of one
+	// removes the others at the destination, and a change of another key
+	// column looks like an update of the same row. Multi-column keys: #43, #199.
+	CodeCompositePrimaryKey = "vitess.source.composite_primary_key"
+	// CodeKeyColumnNotUnique is returned at Open when the column records are
+	// keyed by does not identify one row (no unique index on it alone,
+	// nullable, or unique per shard only in a sharded keyspace).
+	CodeKeyColumnNotUnique = "vitess.source.key_column_not_unique"
+	// CodeOrderingColumnNotUnique is returned at Open, when a snapshot will
+	// run, if the snapshot's ordering column does not identify one row:
+	// keyset paging skips rows that share a value across a page (#198).
+	CodeOrderingColumnNotUnique = "vitess.source.ordering_column_not_unique"
+	// CodeKeyUniquenessUnknown is returned at Open when the table's keys cannot
+	// be read (missing table, no privilege, vtgate error): the source cannot
+	// prove its key and ordering columns unique, so it does not start.
+	CodeKeyUniquenessUnknown = "vitess.source.key_uniqueness_unknown"
 )
 
 // CodedError is an error with a stable code and a suggested fix.
@@ -100,6 +118,15 @@ func (e *CodedError) Error() string {
 
 // Unwrap returns the underlying error.
 func (e *CodedError) Unwrap() error { return e.Err }
+
+// Configuration paths that coded errors name. The source package defines the
+// same names as Config* constants; it imports this package, so they are
+// repeated here.
+const (
+	pathKeyColumn      = "keyColumn"
+	pathOrderingColumn = "orderingColumn"
+	pathTable          = "table"
+)
 
 // CodeOf returns the code of the first [CodedError] in err's chain, or "".
 func CodeOf(err error) string {
